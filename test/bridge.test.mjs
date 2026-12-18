@@ -1,0 +1,168 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { handler } from '../src/bridge.mjs';
+import { controls, optionsFor } from '../src/controls.mjs';
+import { progress } from '../src/progress.mjs';
+import { attachments } from '../src/media.mjs';
+import { incoming, receiveFiles } from '../src/inbox.mjs';
+import { compactContext, conversation, selectConversation } from '../src/session.mjs';
+
+function sandbox(t) {
+  const cwd = process.cwd();
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'im-test-')));
+  process.chdir(root);
+  t.after(() => {
+    process.chdir(cwd);
+    rmSync(root, { recursive: true, force: true });
+  });
+  return root;
+}
+
+function chat(t, options) {
+  const replies = [];
+  const receive = handler({ project: sandbox(t), channel: 'QQ', binding: { owner: 'a' }, ...options });
+  const send = (content, extra) => receive({ direct: true, sender: 'a', content,
+    reply: async line => replies.push(line), ...extra });
+  return { send, replies };
+}
+
+test('pairing requires a private code, persists once and ignores other accounts', async t => {
+  const owners = [];
+  const { send, replies } = chat(t, { binding: { code: 'pair' }, saveOwner: sender => owners.push(sender) });
+  await send('pair', { direct: false });
+  await send('guess');
+  await send('pair');
+  await send('/状态', { sender: 'b' });
+  assert.deepEqual(owners, ['a']);
+  assert.equal(replies.length, 1);
+  assert.match(replies[0], /配对成功/);
+});
+
+test('read-only default, Ultra setting and full access opt-in', async t => {
+  const { send, replies } = chat(t, {});
+  assert.equal(optionsFor(process.cwd(), controls().current()).sandbox, 'read-only');
+  await send('/无沙箱 test');
+  assert.match(replies[0], /未启用/);
+  await send('/思考 ultra');
+  await send('/权限 项目');
+  const saved = controls().current();
+  const opts = optionsFor(process.cwd(), saved);
+  assert.equal(opts.config.model_reasoning_effort, 'ultra');
+  assert.equal(opts.sandbox, 'workspace-write');
+  assert.equal(optionsFor(process.cwd(), saved, true).sandbox, 'danger-full-access');
+});
+
+test('follow-ups reach a running turn, even if the RPC is still starting', async t => {
+  const first = Promise.withResolvers();
+  let onReady;
+  const prompts = [];
+  const { send, replies } = chat(t, { allowFullAccess: true, answer: async (prompt, settings, sender, observe, full, ready) => {
+    onReady = ready;
+    observe('item/completed', { type: 'commandExecution', id: '1' });
+    return first.promise;
+  } });
+  const started = send('first');
+  const followup = send('second');
+  onReady(async prompt => { prompts.push(prompt); return true; });
+  await followup;
+  await send('/状态');
+  await send('/无沙箱 third');
+  first.resolve('finished');
+  await started;
+  assert.deepEqual(prompts, ['second']);
+  assert.match(replies[1], /已执行 1 步/);
+  assert.match(replies[2], /不能中途提高权限/);
+  assert.match(replies.at(-1), /finished/);
+});
+
+test('a delayed result delivery does not swallow the next message', async t => {
+  const delivered = Promise.withResolvers();
+  const sending = Promise.withResolvers();
+  const { send, replies } = chat(t, { answer: async prompt => 'result ' + prompt });
+  const first = send('first', { reply: async () => { sending.resolve(); await delivered.promise; } });
+  await sending.promise;
+  await send('second');
+  delivered.resolve();
+  await first;
+  assert.match(replies[0], /result second/);
+});
+
+test('compaction uses the saved conversation and /new resets it', async t => {
+  const requests = [];
+  const { send, replies } = chat(t, { answer: async input => { requests.push(input); return '已压缩'; } });
+  selectConversation({ threadId: 'abc', name: '测试', owner: 'a' });
+  await send('/会话');
+  assert.match(replies[0], /abc/);
+  await send('/compact');
+  assert.deepEqual(requests, [compactContext]);
+  await send('/new');
+  assert.deepEqual(conversation(), {});
+});
+
+test('QQ streaming shows successive counts, ignores duplicate steps and sends a separate result', async t => {
+  let clock = 0;
+  let refresh;
+  t.mock.method(performance, 'now', () => clock);
+  t.mock.method(globalThis, 'setInterval', callback => { refresh = callback; });
+  const frames = [];
+  const replies = [];
+  const stream = { update: async text => frames.push(text), complete: async () => frames.push('done') };
+  const task = progress(() => stream, async text => replies.push(text));
+  const step = { id: '1', type: 'commandExecution', command: 'npm test' };
+  task.observe('item/started', step);
+  assert.match(task.status(), /正在运行测试/);
+  task.observe('item/completed', step);
+  task.observe('item/completed', step);
+  await new Promise(resolve => setImmediate(resolve));
+  clock = 4100;
+  refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  task.observe('item/completed', { id: '2', type: 'fileChange' });
+  clock = 8300;
+  refresh();
+  await task.sendResult('answer');
+  assert.ok(frames[1].startsWith(frames[0]));
+  assert.match(frames[1], /已执行 1 步/);
+  assert.ok(frames[2].startsWith(frames[1]));
+  assert.match(frames[2], /已执行 2 步/);
+  assert.match(frames[3], /处理结束/);
+  assert.equal(frames[4], 'done');
+  assert.match(replies[0], /answer/);
+});
+
+test('only explicit user commands can send project files, hidden files and symlinks are blocked', async t => {
+  const sent = [];
+  const bot = { sendFile: async (_, { buffer }) => { sent.push(buffer.toString()); return { message: {} }; } };
+  const { send, replies } = chat(t, { answer: async () => '/文件 result.txt',
+    media: (...args) => attachments(bot, process.cwd())(...args) });
+  writeFileSync('result.txt', 'ok');
+  writeFileSync('.env', 'hidden');
+  symlinkSync('.env', 'alias.txt');
+  await send('what is the result?');
+  await send('/文件 alias.txt');
+  await send('/文件 .env');
+  await send('/文件 result.txt');
+  assert.deepEqual(sent, ['ok']);
+  assert.match(replies[0], /\/文件 result.txt/);
+});
+
+test('QQ receives image and file, checks size and redirect destinations', async t => {
+  sandbox(t);
+  const img = { url: 'https://example.qpic.cn/image', filename: '../image.png' };
+  const file = { url: 'https://example.qpic.cn/file', filename: 'readme.txt' };
+  const items = incoming({ attachments: [img, file], msgElements: [{ attachments: [img] }] });
+  assert.equal(items.length, 2);
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (url.pathname === '/redirect') return Response.redirect('https://example.org/');
+    return new Response(url.pathname === '/image' ? Buffer.from('89504e470d0a1a0a', 'hex') : 'hello');
+  });
+  const [text, image] = await receiveFiles(items, '请查看');
+  assert.match(text.text, /readme.txt/);
+  assert.equal(image.type, 'localImage');
+  assert.ok(image.path.startsWith(join(process.cwd(), 'inbox')));
+  await assert.rejects(receiveFiles([{ ...img, size: 51 * 1024 ** 2 }]), /TOO_LARGE/);
+  await assert.rejects(receiveFiles([{ url: 'https://example.qpic.cn/redirect' }]), /UNSUPPORTED_ADDRESS/);
+});

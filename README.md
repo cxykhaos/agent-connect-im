@@ -1,0 +1,140 @@
+# agent-connect-im
+
+通过 QQ、微信、飞书或企业微信私聊本机 Codex。可以在手机上给项目提任务、补充要求、看进度，再回到电脑上继续同一段会话。
+
+桥接进程在本机运行，通过 stdio 调用 `codex app-server`。它沿用本机 Codex 的模型服务、配置和认证，支持已经配置好的第三方模型服务。每个进程连接一个机器人和一个项目，使用出站长连接或长轮询，无需公网回调地址。
+
+| 平台 | 连接方式 | 私聊输入 | 进度 | 回复 |
+| --- | --- | --- | --- | --- |
+| QQ | QQ 机器人 WebSocket | 文字、图片、文件 | 流式消息、普通消息兜底 | 文字、按指令取回图片或文件 |
+| 微信 | iLink 长轮询 | 文字 | 普通消息 | 文字 |
+| 飞书 | 自建应用长连接 | 文字 | 普通消息 | 文字 |
+| 企业微信 | 智能机器人长连接 | 文字 | 普通消息 | 文字 |
+
+## 快速开始
+
+准备 Node.js 22.18 或更高版本，以及可以在目标项目正常对话的 Codex CLI。首次安装 CLI 可运行 `npm install -g @openai/codex`。若命令不在 PATH 中，将 `CODEX_BIN` 设为可执行文件的绝对路径。
+
+~~~sh
+git clone https://github.com/cxykhaos/agent-connect-im.git
+cd agent-connect-im
+npm ci
+codex --version
+npm start -- qq /path/to/project
+~~~
+
+把 `/path/to/project` 换成实际项目目录。首次启动时用手机 QQ 扫描终端二维码，按提示完成机器人绑定。等终端显示已连接后，**将终端显示的配对码单独私发给机器人**。收到“配对成功”后，可以试试下面的消息。
+
+~~~text
+帮我找出这个项目的测试入口
+/会话
+/权限 项目
+修复刚才发现的问题并运行测试
+/状态
+~~~
+
+默认权限为只读。每个机器人和项目仅接受一个配对账号的私聊，忽略群聊和其他账号。配对成功后重启会复用绑定。首次配对前重启会生成新码。一个机器人只运行一个接收进程。并用多个平台时，分别在不同终端启动。
+
+## 平台配置
+
+### QQ
+
+已有 QQ 机器人时，可在当前终端设置 `QQ_APP_ID` 和 `QQ_APP_SECRET`，再运行快速开始里的启动命令。确认机器人开通单聊权限，测试阶段把发送账号加入可用范围。文件发送和流式进度取决于平台授权。
+
+扫码依赖可选包 `@tencent-connect/qqbot-connector`。如果只使用应用凭据，可以用 `npm ci --omit=optional` 安装。遇到 QQ 域名 IPv6 解析超时，可在启动时设置 `QQ_IPV4=1`。
+
+### 微信
+
+~~~sh
+npm start -- weixin /path/to/project
+~~~
+
+用支持 iLink 的微信账号扫码确认，再私发配对码。已有接入信息时，设置 `WEIXIN_BOT_TOKEN` 和 `WEIXIN_BASE_URL`，后者使用登录返回的 HTTPS 服务地址。程序使用消息附带的上下文令牌回复。
+
+QQ 和微信优先使用环境变量，其次读取本机扫码缓存。重新扫码可在启动命令末尾加 `--login`，例如 `npm start -- weixin /path/to/project --login`。再次使用扫码缓存时，请移除对应的环境变量。
+
+### 飞书
+
+在飞书开放平台创建自建应用，启用机器人，申请读取用户发给机器人的单聊消息、以应用身份发送消息的权限。设置 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET` 后启动进程。
+
+~~~sh
+npm start -- feishu /path/to/project
+~~~
+
+在事件与回调中选择长连接，订阅 `im.message.receive_v1`，发布版本并确认账号在可用范围内。打开机器人私聊发送配对码。
+
+### 企业微信
+
+在企业微信创建智能机器人，选择 API 模式的长连接方式，设置 `WECOM_BOT_ID` 和 `WECOM_SECRET`。确认机器人可向单聊用户发送消息。
+
+~~~sh
+npm start -- wecom /path/to/project
+~~~
+
+## 操作指令
+
+| 私聊消息 | 效果 |
+| --- | --- |
+| `/设置`、`/设置 重置` | 查看指令与当前选项，或恢复默认设置 |
+| `/状态` | 查看用时、已完成的工具步骤和当前操作 |
+| `/会话` | 获取当前 Codex 会话的名称与线程 ID |
+| `/new` | 下一条任务新建会话，保留旧会话记录 |
+| `/压缩`、`/compact` | 在空闲时压缩当前会话上下文 |
+| `/思考 Ultra` | 设置低、中、高、极高、Ultra 或默认，具体支持取决于 CLI 和模型服务 |
+| `/模型 模型ID`、`/模型 默认` | 切换模型或恢复本机配置 |
+| `/权限 只读`、`/权限 项目` | 只读或项目可写。项目模式启用网络访问并允许写入项目的 .git 目录 |
+| `/无沙箱 任务内容` | 本机启动前设置 `IM_ALLOW_FULL_ACCESS=1` 后可用，仅对本次任务生效，允许以本机用户权限执行命令 |
+| `/图片 assets/demo.png`、`/文件 dist/build.zip` | QQ 取回项目内的文件，路径可包含空格 |
+
+设置保存在本机，下一轮任务生效。桥接在所选权限下以非交互模式运行，执行时无需逐条确认。任务执行中直接发送新消息会通过 `turn/steer` 补充给当前任务。补充单次无沙箱任务也需要同样的前缀。
+
+### 会话和进度
+
+首次任务完成后，程序会给会话命名，例如“QQ 私聊 · 日期时间”。在使用相同项目路径、模型提供商和 Codex 数据目录的桌面端按名称查找。若原会话已有活跃写入者，桥接会尝试新建分支，此时以 `/会话` 返回的 ID 为准。
+
+进度统计已完成的命令、文件修改、搜索等工具调用，纯文字回答可能为 0 步。QQ 流式消息前期约 4 秒追加一次，长任务逐渐降低频率。普通进度在约 8 秒和 38 秒各提示一次。结果单独发送，最多 3600 个字符。连续 15 分钟没有执行事件会中止本次调用。
+
+### QQ 附件
+
+可以直接发图片或文件，也可以给附件配说明。单个文件上限 50 MiB，平台可能有更低的限制。图片按内容识别，其他文件以本机路径提供给 Codex 分析。压缩包作为普通文件接收。下载失败时回复会区分链接不可用、超时和大小超限等情况。
+
+回传文件需要由配对用户直接发送取回指令。仅支持项目内当前用户拥有的普通文件，跳过隐藏路径和符号链接。`/图片` 支持 PNG、JPEG、GIF。
+
+## 本机数据和自启动
+
+默认状态目录为 `~/.agent-connect-im`，可用 `IM_STATE_DIR` 指向项目外的独立目录。扫码凭据保存在各平台的 `credentials.json` 中，环境变量提供的凭据只在内存使用。配对、偏好、会话引用、微信游标和收到的附件按平台、机器人和项目隔离。终端显示当前状态目录。附件保存在其中的 `inbox/`，可按需清理。要更换配对用户，停止进程，删除对应状态目录的 `binding.json` 并重启。
+
+macOS 可通过 LaunchAgent 登录自启。以下示例用于已经在终端扫码和配对的 QQ 机器人。先停止前台进程，进入本仓库根目录，替换项目路径后运行。需确保登录会话能访问 Codex 所需的配置和环境变量。
+
+~~~sh
+project=/path/to/project
+agent="$HOME/Library/LaunchAgents/io.github.agent-connect-im.qq.plist"
+mkdir -p "$HOME/Library/LaunchAgents"
+plutil -create xml1 "$agent"
+plutil -insert Label -string io.github.agent-connect-im.qq "$agent"
+plutil -insert ProgramArguments -json '[]' "$agent"
+plutil -insert ProgramArguments.0 -string "$(command -v node)" "$agent"
+plutil -insert ProgramArguments.1 -string "$PWD/src/cli.mjs" "$agent"
+plutil -insert ProgramArguments.2 -string qq "$agent"
+plutil -insert ProgramArguments.3 -string "$project" "$agent"
+plutil -insert EnvironmentVariables -json '{}' "$agent"
+plutil -insert EnvironmentVariables.CODEX_BIN -string "$(command -v codex)" "$agent"
+plutil -insert EnvironmentVariables.PATH -string "$PATH" "$agent"
+plutil -insert RunAtLoad -bool YES "$agent"
+plutil -insert KeepAlive -bool YES "$agent"
+launchctl bootstrap "gui/$(id -u)" "$agent"
+~~~
+
+运行以下命令可停止并移除该启动项。
+
+~~~sh
+agent="$HOME/Library/LaunchAgents/io.github.agent-connect-im.qq.plist"
+launchctl bootout "gui/$(id -u)" "$agent"
+rm "$agent"
+~~~
+
+## 开发与许可
+
+运行 `npm test` 执行离线测试。覆盖平台事件与回复、私聊配对、追问、进度、设置、附件和会话切换。测试使用模拟平台事件，无需机器人凭据。
+
+本项目代码采用 [MIT 许可证](LICENSE)。第三方 SDK 适用各自的许可条款。可选的 QQ 扫码包在 npm 标注为 UNLICENSED，由 npm 单独安装。
