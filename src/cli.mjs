@@ -1,12 +1,13 @@
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { parseArgs } from 'node:util';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { handler } from './bridge.mjs';
 import { connect, login } from './channels.mjs';
 
-const usage = '用法：npm start -- <qq|weixin|feishu|wecom> <项目目录> [--login]\n' +
+const usage = '用法：npm start -- <qq|weixin|feishu|wecom> <项目目录> [--agent codex|cursor] [--login]\n' +
   'QQ 和微信支持扫码，--login 可重新扫码。飞书和企业微信的环境变量见 README。';
 const channels = new Map([['qq', 'QQ'], ['weixin', '微信'], ['feishu', '飞书'], ['wecom', '企业微信']]);
 const variables = {
@@ -47,17 +48,27 @@ function valid(channel, credentials) {
 
 async function main(args) {
   if (args.includes('--help') || args.includes('-h')) return console.log(usage);
-  const [channel, path, flag] = args;
+  let parsed;
+  try {
+    parsed = parseArgs({ args, allowPositionals: true, options: {
+      agent: { type: 'string', default: process.env.IM_AGENT ?? 'codex' }, login: { type: 'boolean' }
+    } });
+  } catch {
+    return fail(usage);
+  }
+  const [channel, path] = parsed.positionals;
+  const { agent, login: flag } = parsed.values;
   const scan = channel === 'qq' || channel === 'weixin';
-  if (!channels.has(channel) || !path || args.length > 3 || (flag && (flag !== '--login' || !scan))) {
+  if (!channels.has(channel) || !path || parsed.positionals.length !== 2 || (flag && !scan) || !['codex', 'cursor'].includes(agent)) {
     return fail(usage);
   }
   const project = realpathSync(path);
   if (!statSync(project).isDirectory()) return fail('请指定项目目录。');
   const env = fromEnvironment(channel);
-  const bin = process.env.CODEX_BIN || 'codex';
+  const variable = agent === 'cursor' ? 'CURSOR_BIN' : 'CODEX_BIN';
+  const bin = process.env[variable] || (agent === 'cursor' ? 'cursor-agent' : 'codex');
   if (spawnSync(bin, ['--version'], { stdio: 'ignore', timeout: 10000 }).status !== 0) {
-    return fail('无法启动 Codex。请检查 PATH 或设置 CODEX_BIN 为可执行文件的绝对路径。');
+    return fail('无法启动 ' + agent + '。请检查 PATH 或设置 ' + variable + ' 为可执行文件的绝对路径。');
   }
   const root = resolve(process.env.IM_STATE_DIR || join(homedir(), '.agent-connect-im'));
   mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -83,9 +94,9 @@ async function main(args) {
     binding.code = randomBytes(8).toString('hex');
     console.log('请私聊机器人发送配对码：', binding.code);
   }
-  console.log(channels.get(channel), '项目', project, '状态目录', state);
+  console.log(channels.get(channel), agent, '项目', project, '状态目录', state);
   const createReceiver = media => handler({
-    project, channel: channels.get(channel), binding, media,
+    agent, project, channel: channels.get(channel), binding, media,
     saveOwner: owner => save('binding.json', { owner }),
     allowFullAccess: process.env.IM_ALLOW_FULL_ACCESS === '1', report: console.log
   });

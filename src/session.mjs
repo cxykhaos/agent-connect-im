@@ -2,15 +2,19 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 
-const path = 'conversation.json';
+function statePath(agent) {
+  return agent === 'cursor' ? 'cursor-conversation.json' : 'conversation.json';
+}
 export const compactContext = Symbol('compactContext');
 function userInput(value) {
   return Array.isArray(value) ? value : [{ type: 'text', text: value, text_elements: [] }];
 }
-export function conversation() {
+export function conversation(agent = 'codex') {
+  const path = statePath(agent);
   return existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {};
 }
-export function selectConversation(state) {
+export function selectConversation(state, agent = 'codex') {
+  const path = statePath(agent);
   writeFileSync(path + '.tmp', JSON.stringify(state), { mode: 0o600 });
   renameSync(path + '.tmp', path);
 }

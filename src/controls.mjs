@@ -22,7 +22,7 @@ export function optionsFor(project, settings, fullAccess = false) {
   return options;
 }
 
-export function controls({ allowFullAccess = false, media = false, path = 'preferences.json' } = {}) {
+export function controls({ allowFullAccess = false, media = false, agent = 'codex', path = agent === 'cursor' ? 'cursor-preferences.json' : 'preferences.json' } = {}) {
   let settings = defaults;
   try {
     const saved = JSON.parse(readFileSync(path, 'utf8'));
@@ -31,10 +31,12 @@ export function controls({ allowFullAccess = false, media = false, path = 'prefe
   } catch (err) {
     if (err.code !== 'ENOENT') settings = { ...defaults, permission: '只读' };
   }
-  const status = () => '权限 ' + settings.permission + '｜模型 ' + settings.model + '｜思考 ' + settings.effort;
+  const codex = agent === 'codex';
+  const status = () => (codex ? 'Codex' : 'Cursor') + '｜权限 ' + settings.permission + '｜模型 ' + settings.model +
+    (codex ? '｜思考 ' + settings.effort : '');
   const help = [
-    '/状态 查询进度', '/会话 查看会话名称和编号', '/压缩 或 /compact 压缩上下文',
-    '/new 开始新会话', '/权限 只读|项目', '/模型 模型ID|默认', '/思考 低|中|高|极高|Ultra|默认',
+    '/状态 查询进度', '/会话 查看会话名称和编号', codex && '/压缩 或 /compact 压缩上下文',
+    '/new 开始新会话', '/权限 只读|项目', '/模型 模型ID|默认', codex && '/思考 低|中|高|极高|Ultra|默认',
     allowFullAccess && '/无沙箱 任务内容（仅本条）',
     media && '/图片 路径 或 /文件 路径', '/设置 重置'
   ].filter(Boolean).join('\n');
@@ -42,11 +44,13 @@ export function controls({ allowFullAccess = false, media = false, path = 'prefe
     current: () => ({ ...settings }),
     async handle(input, reply) {
       const [command, value, ...extra] = input.slice(1).split(/\s+/);
+      if (!codex && command === '思考') return reply('Cursor 请通过 /模型 选择模型，/思考 仅适用于 Codex。');
       const field = fields.get(command);
       if (!input.startsWith('/') || !(field || command === '设置')) return false;
       const choice = field === 'effort' && value?.toLowerCase() === 'ultra' ? 'Ultra' : value;
       const next = field ? { ...settings, [field]: choice } : defaults;
       if (input === '/设置 重置' || (field && value && !extra.length && valid(next))) {
+        const changedMode = !codex && settings.permission !== next.permission;
         try {
           writeFileSync(path + '.tmp', JSON.stringify(next), { mode: 0o600 });
           renameSync(path + '.tmp', path);
@@ -55,7 +59,8 @@ export function controls({ allowFullAccess = false, media = false, path = 'prefe
           await reply('保存失败。' + status());
           return true;
         }
-        await reply('已保存，下次请求生效。' + status());
+        const note = changedMode ? '\nCursor 按权限分别续聊。发送 /会话 查看当前模式的会话。' : '';
+        await reply('已保存，下次请求生效。' + status() + note);
       } else {
         await reply(status() + '\n' + help);
       }

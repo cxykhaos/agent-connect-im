@@ -15,3 +15,5 @@ conversation.json
 preferences.json
 credentials.json
 cursor.json
+cursor-conversation.json
+cursor-preferences.json

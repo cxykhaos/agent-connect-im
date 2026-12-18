@@ -1,5 +1,5 @@
 const actions = new Map([
-  ['fileChange', '修改文件'], ['webSearch', '搜索资料'], ['imageView', '查看图片'],
+  ['fileRead', '查看项目文件'], ['fileChange', '修改文件'], ['webSearch', '搜索资料'], ['imageView', '查看图片'],
   ['imageGeneration', '生成图片'], ['mcpToolCall', '调用工具'],
   ['dynamicToolCall', '调用工具'], ['collabAgentToolCall', '协调子任务'],
   ['functionCallOutput', '调用工具']
@@ -29,7 +29,7 @@ function errorCode(error) {
   return http ? 'HTTP ' + http : '网络或连接异常';
 }
 
-export function progress(source, reply, report = () => {}) {
+export function progress(source, reply, report = () => {}, label = 'Codex') {
   const start = performance.now();
   const running = new Map();
   const completed = new Set();
@@ -69,7 +69,7 @@ export function progress(source, reply, report = () => {}) {
     if (running.size) current = '正在' + [...running.values()].at(-1);
     if (running.size > 1) current += ' · ' + running.size + ' 项进行中';
     if (stoppedAt !== undefined) current = '正在发送结果';
-    return 'Codex · ' + summary() + '\n' + current;
+    return label + ' · ' + summary() + '\n' + current;
   }
 
   function log(message) {
@@ -97,9 +97,9 @@ export function progress(source, reply, report = () => {}) {
     try {
       stream ??= open();
       // QQ only renders updates which extend the previously accepted text.
-      const label = running.size ? '正在' + [...running.values()].at(-1) : '分析中';
-      const line = summary() + ' · ' + label;
-      const next = accepted ? accepted + '\n' + line : 'Codex 正在处理';
+      const activity = running.size ? '正在' + [...running.values()].at(-1) : '分析中';
+      const line = summary() + ' · ' + activity;
+      const next = accepted ? accepted + '\n' + line : label + ' 正在处理';
       await stream.update(next);
       accepted = next;
       frames++;
@@ -157,7 +157,7 @@ export function progress(source, reply, report = () => {}) {
   }
 
   async function sendResult(visible) {
-    const parts = Array.from(visible || 'Codex 未返回文本。');
+    const parts = Array.from(visible || label + ' 未返回文本。');
     await finish();
     const available = Math.max(1, replyLimit - notices - Number(Boolean(accepted)));
     const size = source ? Math.max(920, Math.ceil(parts.length / available)) : 920;

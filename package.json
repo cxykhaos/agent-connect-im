@@ -2,7 +2,7 @@
   "name": "agent-connect-im",
   "version": "0.1.0",
   "private": true,
-  "description": "从 QQ、微信、飞书和企业微信私聊操作本机 Codex",
+  "description": "从 QQ、微信、飞书和企业微信私聊操作本机 Codex 或 Cursor Agent",
   "type": "module",
   "license": "MIT",
   "engines": { "node": ">=22.18" },

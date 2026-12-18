@@ -166,3 +166,63 @@ test('QQ receives image and file, checks size and redirect destinations', async 
   await assert.rejects(receiveFiles([{ ...img, size: 51 * 1024 ** 2 }]), /TOO_LARGE/);
   await assert.rejects(receiveFiles([{ url: 'https://example.qpic.cn/redirect' }]), /UNSUPPORTED_ADDRESS/);
 });
+
+
+test('Cursor shows busy status and rejects unsupported commands without starting more turns', async t => {
+  const pending = Promise.withResolvers();
+  const { send, replies } = chat(t, { agent: 'cursor', answer: async () => pending.promise });
+  const first = send('first');
+  await send('second');
+  await send('/状态');
+  await send('/思考 Ultra');
+  await send('/压缩');
+  pending.resolve('done');
+  await first;
+  assert.match(replies[0], /完成后重发/);
+  assert.match(replies[1], /Cursor · 用时/);
+  assert.match(replies[2], /仅适用于 Codex/);
+  assert.match(replies[3], /暂不支持/);
+  assert.match(replies[4], /done/);
+});
+
+test('Cursor CLI resumes only the selected permission and keeps Codex state separate', { skip: process.platform === 'win32' }, async t => {
+  const { send, replies } = chat(t, { agent: 'cursor', allowFullAccess: true });
+  selectConversation({ owner: 'a', threadId: 'codex-id', name: 'codex' });
+  const bin = join(process.cwd(), 'mock-cursor');
+  const original = process.env.CURSOR_BIN;
+  process.env.CURSOR_BIN = bin;
+  t.after(() => {
+    if (original === undefined) delete process.env.CURSOR_BIN;
+    else process.env.CURSOR_BIN = original;
+  });
+  writeFileSync(bin, [
+    '#!/usr/bin/env node',
+    'const args = process.argv.slice(2);',
+    'const input = require("node:fs").readFileSync(0, "utf8");',
+    'const id = args.includes("ask") ? "ask-id" : "write-id";',
+    'const emit = obj => console.log(JSON.stringify(obj));',
+    'emit({type:"system",subtype:"init",session_id:id});',
+    'emit({type:"tool_call",subtype:"completed",call_id:"step",tool_call:{readToolCall:{}}});',
+    'emit({type:"result",subtype:"success",result:args.join(" ")+" "+input.trim().split("\\n").at(-1)});'
+  ].join('\n'), { mode: 0o700 });
+  await send('/模型 local-test');
+  await send('first');
+  assert.match(replies.at(-1), /已执行 1 步/);
+  assert.match(replies.at(-1), /--model local-test --sandbox enabled --mode ask first/);
+  await send('second');
+  assert.match(replies.at(-1), /--resume ask-id/);
+  await send('/权限 项目');
+  await send('third');
+  assert.doesNotMatch(replies.at(-1), /--(?:resume|mode|force)\b/);
+  await send('/无沙箱 one-off');
+  assert.match(replies.at(-1), /--sandbox disabled --force one-off/);
+  assert.doesNotMatch(replies.at(-1), /--resume/);
+  await send('/new');
+  await send('/会话');
+  assert.match(replies.at(-1), /会创建 Cursor/);
+  await send('/权限 只读');
+  await send('/会话');
+  assert.match(replies.at(-1), /ask-id/);
+  assert.equal(conversation().threadId, 'codex-id');
+  assert.equal(controls().current().model, '默认');
+});
