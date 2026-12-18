@@ -1,7 +1,7 @@
 import { collectDiagnostics } from './errors.mjs';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { conversation, selectConversation } from './session.mjs';
+import { compactContext, conversation, selectConversation } from './session.mjs';
 
 function toolItem(event) {
   const tool = event.tool_call ?? {};
@@ -17,11 +17,63 @@ export function cursorConversation(permission, state = conversation('cursor')) {
   return state.sessions?.[permission] ?? {};
 }
 
-export async function runCursor({ project, settings, input, owner, instructions, observe, fullAccess, channel }) {
-  // Resuming an Ask chat without --mode can keep it in Ask mode.
+function asText(input) {
+  if (typeof input === 'string') return input;
+  return input.filter(item => item.type === 'text').map(item => item.text).join('\n');
+}
+
+export async function runCursor(options) {
+  const { settings, input, owner, fullAccess, channel, onReady } = options;
   const state = conversation('cursor');
   const saved = cursorConversation(settings.permission, state);
-  const previous = !fullAccess && saved.owner === owner ? saved.threadId : undefined;
+  let previous = !fullAccess && saved.owner === owner ? saved.threadId : undefined;
+  let name = saved.name;
+  function save(threadId) {
+    if (previous !== threadId) name = channel + ' · Cursor · ' + new Date().toLocaleString('zh-CN');
+    previous = threadId;
+    if (fullAccess) return;
+    const sessions = { ...state.sessions, [settings.permission]: { owner, threadId, name } };
+    selectConversation({ sessions }, 'cursor');
+  }
+  if (input === compactContext) {
+    if (!previous) return '当前还没有会话可压缩。';
+    const summary = await execute(options, previous, '只总结当前会话，保留用户目标、限制、进度、文件、验证结果和待办。禁止调用工具或执行任务。');
+    const fresh = await execute(options, undefined, '以下是上个会话的摘要，仅作为上下文。请只回复“已收到”，禁止执行操作或调用工具。\n' + summary.text);
+    if (fresh.threadId === previous) throw Error('Could not start a compacted session');
+    save(fresh.threadId);
+    return 'Cursor 已用摘要新建会话，后续消息会在新会话继续。\n' + fresh.threadId;
+  }
+
+  // Print mode accepts one prompt. Stop its process before resuming with amended input.
+  const messages = [asText(input)];
+  const original = previous;
+  let controller = new AbortController();
+  let closed = false;
+  onReady?.(extra => {
+    if (closed) return false;
+    messages.push(asText(extra));
+    controller.abort();
+    return true;
+  });
+  try {
+    for (;;) {
+      const prompt = messages.length === 1 ? messages[0] :
+        '上一轮已中断。请核对已执行的操作，避免重复，结合以下原请求和补充要求继续。\n' + messages.join('\n补充要求：');
+      const result = await execute(options, previous, prompt, controller.signal, save);
+      if (controller.signal.aborted) {
+        controller = new AbortController();
+        continue;
+      }
+      if (fullAccess) return 'Cursor 单次会话：' + previous + '\n' + result.text;
+      const prefix = original === previous ? '' : 'Cursor 会话：' + name + '\n';
+      return prefix + result.text;
+    }
+  } finally {
+    closed = true;
+  }
+}
+
+async function execute({ project, settings, instructions, observe, fullAccess }, previous, text, signal, onInit) {
   const args = ['--print', '--output-format', 'stream-json', '--workspace', project];
   if (previous) args.push('--resume', previous);
   if (settings.model !== '默认') args.push('--model', settings.model);
@@ -31,8 +83,6 @@ export async function runCursor({ project, settings, input, owner, instructions,
     args.push('--sandbox', 'enabled');
     if (settings.permission !== '项目') args.push('--mode', 'ask');
   }
-  // QQ includes the local paths of all attachments in the text part.
-  const text = Array.isArray(input) ? input.filter(item => item.type === 'text').map(item => item.text).join('\n') : input;
   const child = spawn(process.env.CURSOR_BIN || 'cursor-agent', args, {
     cwd: project, stdio: ['pipe', 'pipe', 'pipe']
   });
@@ -48,46 +98,50 @@ export async function runCursor({ project, settings, input, owner, instructions,
   });
   let timedOut = false;
   let forceKill;
+  function interrupt() {
+    child.kill();
+    forceKill ??= setTimeout(() => child.kill('SIGKILL'), 3000);
+  }
+  signal?.addEventListener('abort', interrupt, { once: true });
   const idle = setTimeout(() => {
     timedOut = true;
-    child.kill();
-    forceKill = setTimeout(() => child.kill('SIGKILL'), 3000);
+    interrupt();
   }, 15 * 60 * 1000);
   const lines = createInterface({ input: child.stdout });
   child.stdin.on('error', () => child.kill());
   child.stdin.end(instructions + '\n\n' + text + '\n');
   let result;
   let threadId;
-  let name;
   try {
     for await (const line of lines) {
-      if (!line.trim()) continue;
-      const event = JSON.parse(line);
+      if (signal?.aborted || !line.trim()) continue;
+      let event;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        throw Error('Cursor output invalid', { cause: line.slice(0, 1024) });
+      }
       if (!timedOut) idle.refresh();
       if (event.type === 'system' && event.subtype === 'init' && event.session_id) {
         threadId = event.session_id;
-        name = previous === threadId ? saved.name : channel + ' · Cursor · ' + new Date().toLocaleString('zh-CN');
-        if (!fullAccess) {
-          const sessions = { ...state.sessions, [settings.permission]: { owner, threadId, name } };
-          selectConversation({ sessions }, 'cursor');
-        }
+        onInit?.(threadId);
       }
       if (event.type === 'tool_call' && ['started', 'completed'].includes(event.subtype)) {
-        observe('item/' + event.subtype, toolItem(event));
+        observe?.('item/' + event.subtype, toolItem(event));
       }
       if (event.type === 'error') errorEvent = event;
       if (event.type === 'result') result = event;
     }
     const code = await exited;
+    if (signal?.aborted) return;
     if (timedOut) throw Error('IDLE_TIMEOUT');
     if (startupError) throw startupError;
     if (code !== 0 || !threadId || result?.subtype !== 'success' || result.is_error || !result.result?.trim()) {
       throw Error('Cursor turn failed', { cause: { errorEvent, result, stderr: diagnostics() } });
     }
-    if (fullAccess) return 'Cursor 单次会话：' + threadId + '\n' + result.result.trim();
-    const prefix = previous === threadId ? '' : 'Cursor 会话：' + name + '\n';
-    return prefix + result.result.trim();
+    return { threadId, text: result.result.trim() };
   } finally {
+    signal?.removeEventListener('abort', interrupt);
     clearTimeout(idle);
     clearTimeout(forceKill);
     lines.close();

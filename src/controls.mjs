@@ -35,10 +35,10 @@ export function controls({ allowFullAccess = false, media = false, agent = 'code
   const status = () => (codex ? 'Codex' : 'Cursor') + '｜权限 ' + settings.permission + '｜模型 ' + settings.model +
     (codex ? '｜思考 ' + settings.effort : '');
   const help = [
-    '/状态 查询进度', '/会话 查看会话名称和编号', codex && '/压缩 或 /compact 压缩上下文',
+    '/状态 查询进度', '/会话 查看会话名称和编号', '/压缩 或 /compact 压缩上下文',
     '/new 开始新会话', '/权限 只读|项目', '/模型 模型ID|默认', codex && '/思考 低|中|高|极高|Ultra|默认',
     allowFullAccess && '/无沙箱 任务内容（仅本条）',
-    media && '/图片 路径 或 /文件 路径', '/设置 重置'
+    media && '/图片、/文件、/语音 + 路径\n/朗读 文字 或 /语音回复 问题', '/设置 重置'
   ].filter(Boolean).join('\n');
   return {
     current: () => ({ ...settings }),

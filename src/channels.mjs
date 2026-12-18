@@ -2,6 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { QQBot } from '@tencent-connect/qqbot-nodejs';
 import { ILinkClient, loginWithQR, MessageType } from 'weixin-ilink';
 import qrcode from 'qrcode-terminal';
+import { feishuAttachment, qqAttachment, sendFeishu, sendWeixin, wecomAttachments, weixinAttachments } from './channel-media.mjs';
 import { attachments } from './media.mjs';
 
 // The SDK callbacks must return quickly so the next message can steer a live turn.
@@ -24,7 +25,7 @@ export function qqMessage(bot, msg) {
   return {
     direct: msg.kind === 'c2c' && !msg.author?.isBot && target?.scope === 'c2c',
     sender: msg.author?.id || msg.senderId, id: msg.messageId,
-    content: msg.content, attachments: msg.attachments, msgElements: msg.msgElements,
+    content: msg.content, attachments: msg.attachments?.map(qqAttachment), msgElements: msg.msgElements,
     replyTarget: target, reply: text => bot.sendText(target, text),
     openStream: target?.msgId ? () => bot.openStream({ target }) : undefined
   };
@@ -32,19 +33,20 @@ export function qqMessage(bot, msg) {
 
 export function feishuMessage(client, { sender, message }) {
   if (message?.chat_type !== 'p2p' || sender?.sender_type !== 'user') return;
-  let content;
-  if (message.message_type === 'text') {
-    try { content = JSON.parse(message.content).text; } catch { return; }
+  let data;
+  try { data = JSON.parse(message.content); } catch { return; }
+  async function send(type, payload) {
+    const result = await client.im.message.create({
+      params: { receive_id_type: 'chat_id' },
+      data: { receive_id: message.chat_id, msg_type: type, content: JSON.stringify(payload) }
+    });
+    if (result.code) throw Error('Feishu delivery failed');
   }
   return {
-    direct: true, sender: sender.sender_id?.open_id, id: message.message_id, content,
-    async reply(text) {
-      const result = await client.im.message.create({
-        params: { receive_id_type: 'chat_id' },
-        data: { receive_id: message.chat_id, msg_type: 'text', content: JSON.stringify({ text }) }
-      });
-      if (result.code) throw Error('Feishu delivery failed');
-    }
+    direct: true, sender: sender.sender_id?.open_id, id: message.message_id, content: data.text,
+    attachments: feishuAttachment(client, message, data),
+    replyTarget: (type, file) => sendFeishu(client, send, type, file),
+    reply: text => send('text', { text })
   };
 }
 
@@ -52,8 +54,15 @@ export function wecomMessage(client, frame) {
   const body = frame.body;
   if (body?.chattype !== 'single') return;
   const sender = body.from?.userid;
+  const parts = body.mixed?.msg_item || [body];
   return {
-    direct: true, sender, id: body.msgid, content: body.text?.content,
+    direct: true, sender, id: body.msgid, content: parts.map(p => p.text?.content).filter(Boolean).join('\n'),
+    attachments: wecomAttachments(client, parts),
+    async replyTarget(type, { buffer, filename }) {
+      const upload = await client.uploadMedia(buffer, { type, filename });
+      if (!upload.media_id) throw Error('Media upload failed');
+      await client.sendMediaMessage(sender, type, upload.media_id);
+    },
     reply: text => client.sendMessage(sender, { msgtype: 'markdown', markdown: { content: text } })
   };
 }
@@ -65,6 +74,8 @@ export function weixinMessage(client, msg) {
   const id = msg.client_id || msg.seq || (msg.message_id && [msg.message_id, msg.create_time_ms, content]);
   return {
     direct: true, sender: msg.from_user_id, id, content,
+    attachments: weixinAttachments(msg.item_list || []),
+    replyTarget: (type, file) => sendWeixin(client, msg, type, file),
     reply: text => client.sendText(msg.from_user_id, text, msg.context_token)
   };
 }
@@ -96,7 +107,7 @@ export async function connect(channel, credentials, project, createReceiver, cur
     bot.on('resumed', ready);
     return bot.start();
   }
-  const dispatch = dispatchTo(createReceiver());
+  const dispatch = dispatchTo(createReceiver(attachments(null, project, channel)));
   if (channel === 'feishu') {
     const lark = await import('@larksuiteoapi/node-sdk');
     const options = { ...credentials, domain: lark.Domain.Feishu, logger: quiet };

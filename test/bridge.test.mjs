@@ -168,9 +168,12 @@ test('QQ receives image and file, checks size and redirect destinations', async 
 });
 
 
-test('Cursor shows busy status and rejects unsupported commands without starting more turns', async t => {
+test('Cursor acknowledges added messages and reports active status', async t => {
   const pending = Promise.withResolvers();
-  const { send, replies } = chat(t, { agent: 'cursor', answer: async () => pending.promise });
+  const { send, replies } = chat(t, { agent: 'cursor', answer: async (...args) => {
+    args.at(-1)(text => text === 'second');
+    return pending.promise;
+  } });
   const first = send('first');
   await send('second');
   await send('/状态');
@@ -178,10 +181,10 @@ test('Cursor shows busy status and rejects unsupported commands without starting
   await send('/压缩');
   pending.resolve('done');
   await first;
-  assert.match(replies[0], /完成后重发/);
+  assert.match(replies[0], /已追加/);
   assert.match(replies[1], /Cursor · 用时/);
   assert.match(replies[2], /仅适用于 Codex/);
-  assert.match(replies[3], /暂不支持/);
+  assert.match(replies[3], /正在执行/);
   assert.match(replies[4], /done/);
 });
 
@@ -306,4 +309,52 @@ test('delivery failure sends one short fallback without repeating the request', 
   assert.equal(replies.length, 2);
   assert.match(replies[1], /回复失败/);
   assert.doesNotMatch(replies[1], /private-value/);
+});
+
+
+test('Cursor interrupts instead of waiting and saves compacted state only after the handoff', { skip: process.platform === 'win32', timeout: 8000 }, async t => {
+  const { send, replies } = chat(t, { agent: 'cursor' });
+  mockCli(t, 'CURSOR_BIN', `
+    const fs = require('node:fs');
+    const text = fs.readFileSync(0, 'utf8');
+    const emit = event => console.log(JSON.stringify(event));
+    const fresh = text.includes('以下是上个会话的摘要');
+    emit({type:'system',subtype:'init',session_id:fresh ? 'new-id' : 'old-id'});
+    if (fresh && (!text.includes('saved-summary') || process.argv.includes('--resume'))) process.exit(1);
+    if (text.includes('original') && !text.includes('added')) {
+      setTimeout(() => process.exit(1), 5000);
+    } else {
+      const result = text.includes('只总结') ? 'saved-summary' : text;
+      emit({type:'result',subtype:'success',result});
+    }
+  `);
+  const first = send('original');
+  await send('added');
+  await first;
+  assert.match(replies[0], /已追加/);
+  assert.match(replies.at(-1), /original[\s\S]*added/);
+  await send('/compact');
+  assert.match(replies.at(-1), /摘要新建会话/);
+  assert.equal(conversation('cursor').sessions['只读'].threadId, 'new-id');
+  await send('/压缩');
+  assert.match(replies.at(-1), /压缩失败/);
+  assert.equal(conversation('cursor').sessions['只读'].threadId, 'new-id');
+});
+
+test('voice replies use the text result and voice input is steered as text', async t => {
+  const requests = [];
+  const finish = Promise.withResolvers();
+  const { send, replies } = chat(t, {
+    media: async line => requests.push(line),
+    answer: async (text, settings, user, observe, full, ready) => {
+      ready(extra => { requests.push(extra); return true; });
+      return finish.promise;
+    }
+  });
+  const first = send('/语音回复 当前任务');
+  await send('', { attachments: [{ transcript: '补充要求' }] });
+  finish.resolve('回复内容');
+  await first;
+  assert.deepEqual(requests, ['补充要求', '/朗读 回复内容']);
+  assert.match(replies.at(-1), /回复内容/);
 });

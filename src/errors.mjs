@@ -25,6 +25,7 @@ function describe(text, status) {
   if (/disconnected|connection.?failed|stream.?error|ENOTFOUND|ECONN|fetch failed|network error|broken pipe/i.test(text)) {
     return '连接中断，请检查本机代理、网络和模型服务地址。';
   }
+  if (/Workspace Trust Required/i.test(text)) return '请先在本机项目目录运行 cursor-agent 确认工作区信任。';
   if (/ENOENT/.test(text)) return '本机找不到所需文件，请检查 CLI 路径和项目目录。';
   if (/ENOSPC/.test(text)) return '本机磁盘空间不足，请清理后重试。';
   if (/interrupted|cancelled|canceled/i.test(text)) return '任务已中断，请确认执行进度后再试。';

@@ -5,14 +5,24 @@
   "description": "从 QQ、微信、飞书和企业微信私聊操作本机 Codex 或 Cursor Agent",
   "type": "module",
   "license": "MIT",
-  "engines": { "node": ">=22.18" },
-  "scripts": { "start": "node src/cli.mjs", "test": "node --test" },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node src/cli.mjs",
+    "test": "node --test"
+  },
   "dependencies": {
+    "@ffmpeg-installer/ffmpeg": "1.1.0",
     "@larksuiteoapi/node-sdk": "1.78.0",
     "@tencent-connect/qqbot-nodejs": "1.1.0",
     "@wecom/aibot-node-sdk": "1.0.7",
     "qrcode-terminal": "0.12.0",
+    "silk-wasm": "3.7.1",
+    "wechat-ilink-client": "0.1.0",
     "weixin-ilink": "0.1.0"
   },
-  "optionalDependencies": { "@tencent-connect/qqbot-connector": "1.2.0" }
+  "optionalDependencies": {
+    "@tencent-connect/qqbot-connector": "1.2.0"
+  }
 }
