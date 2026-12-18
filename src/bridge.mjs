@@ -1,3 +1,4 @@
+import { failure } from './errors.mjs';
 import { compactContext, conversation, selectConversation, runTurn } from './session.mjs';
 import { cursorConversation, runCursor } from './cursor.mjs';
 import { optionsFor, controls } from './controls.mjs';
@@ -22,8 +23,17 @@ export function handler({ agent = 'codex', project, channel, binding, saveOwner,
   let compacting;
   let active;
   return async function receive(msg) {
+    if (!msg.sender || !msg.direct) return;
+    try {
+      await handle(msg);
+    } catch (error) {
+      if (binding.owner !== msg.sender) throw error;
+      await msg.reply(failure(label, error, '消息处理或回复'));
+    }
+  };
+
+  async function handle(msg) {
     const { sender, reply } = msg;
-    if (!sender || !msg.direct) return;
     const input = msg.content?.trim() || '';
     if (!binding.owner) {
       if (!binding.code || input !== binding.code) return;
@@ -51,7 +61,7 @@ export function handler({ agent = 'codex', project, channel, binding, saveOwner,
       const current = conversation();
       if (!current.threadId || current.owner !== sender) return reply('当前还没有会话可压缩。');
       compacting = answer(compactContext, config.current(), sender)
-        .catch(() => '上下文压缩未完成，请稍后重试。')
+        .catch(error => failure(label, error, '上下文压缩'))
         .finally(() => { compacting = undefined; });
       const result = compacting;
       await reply('正在压缩当前会话的上下文。').catch(() => {});
@@ -106,7 +116,12 @@ export function handler({ agent = 'codex', project, channel, binding, saveOwner,
         return reply(live.fullAccess ? '当前任务使用单次无沙箱权限。要补充本次任务，请同样加 /无沙箱 前缀。' : '当前任务不能中途提高权限，请结束后再发 /无沙箱 请求。');
       }
       const steer = await live.ready.promise;
-      const accepted = steer && await steer(prompt);
+      let accepted;
+      try {
+        accepted = steer && await steer(prompt);
+      } catch (error) {
+        return reply(failure(label, error, '补充消息'));
+      }
       return reply(accepted ? '已发给正在执行的 Codex。' : '当前任务已结束或连接中断，补充消息未确认送达，请重发。');
     }
     const ready = Promise.withResolvers();
@@ -115,11 +130,9 @@ export function handler({ agent = 'codex', project, channel, binding, saveOwner,
     active = current;
     let output;
     try {
-      output = await answer(prompt, config.current(), sender, current.observe, fullAccess, ready.resolve).catch(error => {
-        if (error.message === 'IDLE_TIMEOUT') return '连续 15 分钟没有收到 ' + label + ' 执行事件，本次任务已停止。';
-        if (cursor) return 'Cursor 执行失败，请检查本机 cursor-agent 登录状态、模型与工作区权限。';
-        return 'Codex 本次执行中断，请在桌面会话查看最后一步。后续消息将继续处理。';
-      });
+      output = await answer(prompt, config.current(), sender, current.observe, fullAccess, ready.resolve);
+    } catch (error) {
+      output = failure(label, error);
     } finally {
       ready.resolve(null);
       live = undefined;
@@ -130,5 +143,5 @@ export function handler({ agent = 'codex', project, channel, binding, saveOwner,
     const chars = Array.from(output.trim());
     const visible = chars.slice(0, 3600).join('') + (chars.length > 3600 ? '…（已截断）' : '');
     await current.sendResult(visible);
-  };
+  }
 }

@@ -1,3 +1,4 @@
+import { collectDiagnostics } from './errors.mjs';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -30,10 +31,10 @@ async function compactThread(threadId, request, next) {
         (method === 'item/completed' && params.item.type === 'contextCompaction')) {
       compactedTurn = params.turnId;
     }
-    if (method === 'error' && !params.willRetry) throw Error('Compaction failed');
+    if (method === 'error' && !params.willRetry) throw Error('Compaction failed', { cause: params.error });
     if (method !== 'turn/completed') continue;
     if (params.turn.status !== 'completed' || params.turn.id !== compactedTurn) {
-      throw Error('Compaction incomplete');
+      throw Error(params.turn.status, { cause: params.turn.error });
     }
     return;
   }
@@ -44,22 +45,27 @@ export async function runTurn(project, options, input, owner, instructions, obse
   const previous = saved.owner === owner ? saved.threadId : undefined;
   if (input === compactContext && !previous) return '当前还没有会话可压缩。';
   const child = spawn(process.env.CODEX_BIN || 'codex', ['app-server'], {
-    cwd: project, stdio: ['pipe', 'pipe', 'ignore']
+    cwd: project, stdio: ['pipe', 'pipe', 'pipe']
   });
+  const diagnostics = collectDiagnostics(child.stderr);
+  let startupError;
   let timedOut = false;
   const idle = setTimeout(() => {
     timedOut = true;
     child.kill();
   }, 15 * 60 * 1000);
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  child.on('error', () => child.stdout.destroy());
+  child.on('error', error => {
+    startupError = error;
+    child.stdout.destroy();
+  });
   child.stdin.on('error', () => child.kill());
   let sequence = 0;
   const steering = new Map();
   let closed = false;
   async function next() {
     const event = await lines.next();
-    if (event.done) throw Error('Codex disconnected');
+    if (event.done) throw startupError ?? Error('Codex disconnected', { cause: diagnostics() });
     const data = JSON.parse(event.value);
     if (data.id != null || /^(item|turn)\//.test(data.method)) idle.refresh();
     if (data.method && data.id != null) {
@@ -73,7 +79,7 @@ export async function runTurn(project, options, input, owner, instructions, obse
     while (true) {
       const event = await next();
       if (event.method || event.id !== id) continue;
-      if (event.error) throw Error(method + ' failed: ' + event.error.message.slice(0, 220));
+      if (event.error) throw Error(method + ' failed', { cause: event.error });
       return event.result;
     }
   }
@@ -86,7 +92,7 @@ export async function runTurn(project, options, input, owner, instructions, obse
       try {
         return await request('thread/resume', resume);
       } catch (error) {
-        if (!error.message.includes('active writer')) throw error;
+        if (!error.cause?.message?.includes('active writer')) throw error;
         return request('thread/fork', resume);
       }
     }
@@ -110,8 +116,8 @@ export async function runTurn(project, options, input, owner, instructions, obse
       if (closed) return false;
       const id = ++sequence;
       const params = { threadId, expectedTurnId: turn.id, input: userInput(text) };
-      return new Promise(resolve => {
-        steering.set(id, resolve);
+      return new Promise((resolve, reject) => {
+        steering.set(id, { resolve, reject });
         child.stdin.write(JSON.stringify({ id, method: 'turn/steer', params }) + '\n');
       });
     });
@@ -119,12 +125,17 @@ export async function runTurn(project, options, input, owner, instructions, obse
     while (true) {
       const event = await next();
       if (!event.method && steering.has(event.id)) {
-        steering.get(event.id)(event.result?.turnId === turn.id);
+        const pending = steering.get(event.id);
+        if (event.error) pending.reject(Error('Steering failed', { cause: event.error }));
+        else pending.resolve(event.result?.turnId === turn.id);
         steering.delete(event.id);
         continue;
       }
       const { method, params: data } = event;
       if (data?.threadId !== threadId) continue;
+      if (method === 'error' && !data.willRetry && (!data.turnId || data.turnId === turn.id)) {
+        throw Error('Turn failed', { cause: data.error });
+      }
       if (data.turnId === turn.id && data.item && (method === 'item/started' || method === 'item/completed')) {
         observe?.(method, data.item);
       }
@@ -133,8 +144,8 @@ export async function runTurn(project, options, input, owner, instructions, obse
       }
       if (method === 'turn/completed' && data.turn.id === turn.id) {
         closed = true;
+        if (data.turn.status !== 'completed' || !result) throw Error(data.turn.status, { cause: data.turn.error });
         if (created) await request('thread/name/set', { threadId, name }).catch(() => {});
-        if (data.turn.status !== 'completed' || !result) throw Error('Turn failed');
         return created ? 'Codex 会话：' + name + '\n' + result.trim() : result.trim();
       }
     }
@@ -143,7 +154,7 @@ export async function runTurn(project, options, input, owner, instructions, obse
     throw error;
   } finally {
     closed = true;
-    for (const resolve of steering.values()) resolve(false);
+    for (const { resolve } of steering.values()) resolve(false);
     clearTimeout(idle);
     child.stdin.end();
     setTimeout(() => child.kill(), 3000).unref();

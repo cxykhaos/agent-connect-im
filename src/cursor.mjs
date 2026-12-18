@@ -1,3 +1,4 @@
+import { collectDiagnostics } from './errors.mjs';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { conversation, selectConversation } from './session.mjs';
@@ -33,10 +34,16 @@ export async function runCursor({ project, settings, input, owner, instructions,
   // QQ includes the local paths of all attachments in the text part.
   const text = Array.isArray(input) ? input.filter(item => item.type === 'text').map(item => item.text).join('\n') : input;
   const child = spawn(process.env.CURSOR_BIN || 'cursor-agent', args, {
-    cwd: project, stdio: ['pipe', 'pipe', 'ignore']
+    cwd: project, stdio: ['pipe', 'pipe', 'pipe']
   });
+  const diagnostics = collectDiagnostics(child.stderr);
+  let startupError;
+  let errorEvent;
   const exited = new Promise(resolve => {
-    child.once('error', () => resolve(-1));
+    child.once('error', error => {
+      startupError = error;
+      resolve(-1);
+    });
     child.once('close', resolve);
   });
   let timedOut = false;
@@ -68,12 +75,14 @@ export async function runCursor({ project, settings, input, owner, instructions,
       if (event.type === 'tool_call' && ['started', 'completed'].includes(event.subtype)) {
         observe('item/' + event.subtype, toolItem(event));
       }
+      if (event.type === 'error') errorEvent = event;
       if (event.type === 'result') result = event;
     }
     const code = await exited;
     if (timedOut) throw Error('IDLE_TIMEOUT');
+    if (startupError) throw startupError;
     if (code !== 0 || !threadId || result?.subtype !== 'success' || result.is_error || !result.result?.trim()) {
-      throw Error('Cursor turn failed');
+      throw Error('Cursor turn failed', { cause: { errorEvent, result, stderr: diagnostics() } });
     }
     if (fullAccess) return 'Cursor 单次会话：' + threadId + '\n' + result.result.trim();
     const prefix = previous === threadId ? '' : 'Cursor 会话：' + name + '\n';

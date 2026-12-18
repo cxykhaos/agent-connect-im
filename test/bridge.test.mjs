@@ -226,3 +226,84 @@ test('Cursor CLI resumes only the selected permission and keeps Codex state sepa
   assert.equal(conversation().threadId, 'codex-id');
   assert.equal(controls().current().model, '默认');
 });
+
+
+function mockCli(t, variable, source) {
+  const original = process.env[variable];
+  const path = join(process.cwd(), variable.toLowerCase() + '.cjs');
+  writeFileSync(path, '#!/usr/bin/env node\n' + source, { mode: 0o700 });
+  process.env[variable] = path;
+  t.after(() => {
+    if (original === undefined) delete process.env[variable];
+    else process.env[variable] = original;
+  });
+}
+
+test('Codex reports final errors once, keeps retries quiet and recovers next turn', { skip: process.platform === 'win32' }, async t => {
+  const { send, replies } = chat(t, {});
+  mockCli(t, 'CODEX_BIN', `
+    const emit = data => console.log(JSON.stringify(data));
+    const threadId = 'chat';
+    const turnId = 'turn';
+    require('node:readline').createInterface({input: process.stdin}).on('line', line => {
+      const {id,method,params} = JSON.parse(line);
+      if (method === 'thread/compact/start') {
+        emit({id,error:{message:'HTTP 401 secret-text'}});
+        return;
+      }
+      emit({id,result:{thread:{id:threadId},turn:{id:turnId}}});
+      if (method !== 'turn/start') return;
+      const prompt = params.input[0].text;
+      const error = {message:'secret-text',codexErrorInfo:{httpConnectionFailed:{httpStatusCode:429}}};
+      emit({method:'error',params:{threadId,turnId,error,willRetry:prompt !== 'limit'}});
+      if (prompt === 'limit') return;
+      if (prompt === 'fail') {
+        emit({method:'turn/completed',params:{threadId,turn:{id:turnId,status:'failed',error:{message:'HTTP 503 secret-text'}}}});
+        return;
+      }
+      emit({method:'item/completed',params:{threadId,turnId,item:{type:'agentMessage',text:'finished'}}});
+      emit({method:'turn/completed',params:{threadId,turn:{id:turnId,status:'completed'}}});
+    });
+  `);
+  await send('limit');
+  await send('fail');
+  await send('retry');
+  await send('/compact');
+  assert.equal(replies.length, 5);
+  assert.match(replies[0], /Codex 请求失败（HTTP 429）。请求被限流/);
+  assert.match(replies[1], /HTTP 503.*模型服务异常/);
+  assert.match(replies[2], /finished/);
+  assert.match(replies[4], /上下文压缩失败.*HTTP 401.*认证失败/);
+  assert.doesNotMatch(replies.join(''), /secret-text/);
+});
+
+test('Cursor errors from result and stderr reach the paired user without raw diagnostics', { skip: process.platform === 'win32' }, async t => {
+  const { send, replies } = chat(t, { agent: 'cursor' });
+  mockCli(t, 'CURSOR_BIN', `
+    const input = require('node:fs').readFileSync(0, 'utf8');
+    if (input.includes('quota')) {
+      console.log(JSON.stringify({type:'result',is_error:true,result:'insufficient_quota private-value'}));
+    } else {
+      console.error('HTTP 401 private-value');
+    }
+    process.exitCode = 1;
+  `);
+  await send('quota');
+  await send('login');
+  assert.match(replies[0], /Cursor 请求失败.*额度不足/);
+  assert.match(replies[1], /Cursor 请求失败.*HTTP 401.*认证失败/);
+  assert.doesNotMatch(replies.join(''), /private-value/);
+});
+
+test('delivery failure sends one short fallback without repeating the request', async t => {
+  let executions = 0;
+  const { send, replies } = chat(t, { answer: async () => { executions++; return 'done'; } });
+  await send('test', { reply: async text => {
+    replies.push(text);
+    if (replies.length === 1) throw Error('network error private-value');
+  } });
+  assert.equal(executions, 1);
+  assert.equal(replies.length, 2);
+  assert.match(replies[1], /回复失败/);
+  assert.doesNotMatch(replies[1], /private-value/);
+});
