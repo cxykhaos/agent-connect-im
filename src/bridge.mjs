@@ -46,7 +46,7 @@ export function handler({ agent = 'codex', project, channel, binding, saveOwner,
     const files = media ? incoming(msg) : [];
     if (!files.length && input === '/状态') {
       if (compacting) return reply('正在压缩当前会话的上下文。');
-      if (active) return reply(active.status());
+      if (active) return active.follow(msg.openStream, reply, msg.proactive);
       return reply(label + ' 已连接，当前没有正在执行的任务。');
     }
     if (!files.length && input === '/会话') {
@@ -135,7 +135,7 @@ export function handler({ agent = 'codex', project, channel, binding, saveOwner,
     const ready = Promise.withResolvers();
     const turn = { ready, fullAccess, spoken };
     live = turn;
-    const current = progress(msg.openStream, reply, report, label);
+    const current = progress(msg.openStream, reply, report, label, msg.proactive);
     active = current;
     let output;
     try {

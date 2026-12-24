@@ -251,17 +251,17 @@ test('Codex reports final errors once, keeps retries quiet and recovers next tur
     require('node:readline').createInterface({input: process.stdin}).on('line', line => {
       const {id,method,params} = JSON.parse(line);
       if (method === 'thread/compact/start') {
-        emit({id,error:{message:'HTTP 401 secret-text'}});
+        emit({id,error:{message:'HTTP 401 unauthorized, Authorization: Bearer secret-text'}});
         return;
       }
       emit({id,result:{thread:{id:threadId},turn:{id:turnId}}});
       if (method !== 'turn/start') return;
       const prompt = params.input[0].text;
-      const error = {message:'secret-text',codexErrorInfo:{httpConnectionFailed:{httpStatusCode:429}}};
+      const error = {message:'Too many requests, api_key=secret-text',codexErrorInfo:{httpConnectionFailed:{httpStatusCode:429}}};
       emit({method:'error',params:{threadId,turnId,error,willRetry:prompt !== 'limit'}});
       if (prompt === 'limit') return;
       if (prompt === 'fail') {
-        emit({method:'turn/completed',params:{threadId,turn:{id:turnId,status:'failed',error:{message:'HTTP 503 secret-text'}}}});
+        emit({method:'turn/completed',params:{threadId,turn:{id:turnId,status:'failed',error:{message:'HTTP 503 upstream unavailable, token=secret-text'}}}});
         return;
       }
       emit({method:'item/completed',params:{threadId,turnId,item:{type:'agentMessage',text:'finished'}}});
@@ -277,6 +277,8 @@ test('Codex reports final errors once, keeps retries quiet and recovers next tur
   assert.match(replies[1], /HTTP 503.*模型服务异常/);
   assert.match(replies[2], /finished/);
   assert.match(replies[4], /上下文压缩失败.*HTTP 401.*认证失败/);
+  assert.match(replies[0], /报错：Too many requests/);
+  assert.match(replies[1], /报错：HTTP 503 upstream unavailable/);
   assert.doesNotMatch(replies.join(''), /secret-text/);
 });
 
@@ -285,9 +287,9 @@ test('Cursor errors from result and stderr reach the paired user without raw dia
   mockCli(t, 'CURSOR_BIN', `
     const input = require('node:fs').readFileSync(0, 'utf8');
     if (input.includes('quota')) {
-      console.log(JSON.stringify({type:'result',is_error:true,result:'insufficient_quota private-value'}));
+      console.log(JSON.stringify({type:'result',is_error:true,result:'insufficient_quota balance exhausted, api_key=private-value'}));
     } else {
-      console.error('HTTP 401 private-value');
+      console.error('HTTP 401 unauthorized, token=private-value');
     }
     process.exitCode = 1;
   `);
@@ -295,6 +297,8 @@ test('Cursor errors from result and stderr reach the paired user without raw dia
   await send('login');
   assert.match(replies[0], /Cursor 请求失败.*额度不足/);
   assert.match(replies[1], /Cursor 请求失败.*HTTP 401.*认证失败/);
+  assert.match(replies[0], /报错：insufficient_quota balance exhausted/);
+  assert.match(replies[1], /报错：HTTP 401 unauthorized/);
   assert.doesNotMatch(replies.join(''), /private-value/);
 });
 
@@ -303,7 +307,7 @@ test('delivery failure sends one short fallback without repeating the request', 
   const { send, replies } = chat(t, { answer: async () => { executions++; return 'done'; } });
   await send('test', { reply: async text => {
     replies.push(text);
-    if (replies.length === 1) throw Error('network error private-value');
+    if (replies.length === 1) throw Error('network error token=private-value');
   } });
   assert.equal(executions, 1);
   assert.equal(replies.length, 2);

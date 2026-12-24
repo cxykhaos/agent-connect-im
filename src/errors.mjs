@@ -1,5 +1,42 @@
-// Diagnostics may contain prompts, credentials, local paths or entire HTTP bodies.
-// Only fixed descriptions and validated HTTP status codes may leave the bridge.
+// Only read message fields, never serialize whole errors into the IM reply.
+function messageOf(detail, depth = 0) {
+  if (depth > 5) return '';
+  if (typeof detail === 'string') return detail;
+  if (!detail || typeof detail !== 'object') return '';
+  for (const key of ['error', 'message', 'errorEvent', 'result', 'stderr']) {
+    const value = messageOf(detail[key], depth + 1);
+    if (value) return value;
+  }
+  return '';
+}
+
+function diagnostic(error) {
+  const detail = error?.cause ?? error;
+  let message = messageOf(detail);
+  if (error?.message === 'Codex disconnected' || (typeof detail?.stderr === 'string' && message === detail.stderr)) {
+    message = message.split(/\r?\n/).find(line => /error|failed|HTTP [45]\d\d|timeout|错误|失败/i.test(line)) || '';
+  }
+  const json = message.indexOf('{');
+  if (json >= 0) {
+    const prefix = message.slice(0, json);
+    try {
+      const body = JSON.parse(message.slice(json));
+      message = prefix + (messageOf(body?.error) || messageOf(body?.message));
+    } catch {
+      message = prefix;
+    }
+  }
+  const safe = message.split(/[\r\n]|\b(?:request body|response body|headers|prompt|input_text|instructions|payload|stack trace)\s*[:=]/i)[0]
+    .replace(/\x1b\[[\d;]*m/g, '')
+    .replace(/(?:https?|wss?):\/\/\S+|(?:[A-Za-z]:[\\/]|\/(?:Users|home|private|var|tmp|root|etc)\/)[^\s]+/gi, '[已隐藏]')
+    .replace(/\b(?:authorization|cookie|bearer|basic|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|password|secret|token|appsecret)\b["'\s:=]+.*/gi, '[已隐藏]')
+    .replace(/\b(?:secret|private|token|password)[_-][\w-]+/gi, '[已隐藏]')
+    .replace(/\b(?:sk-|gh[pousr]_|github_pat_|eyJ)[\w.=-]+|[\w-]{28,}|\b[\w.-]+@[\w.-]+\b/g, '[已隐藏]')
+    .replace(/\b(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*\d)[A-Za-z0-9_-]{16,}\b/g, '[已隐藏]')
+    .replace(/[\p{Cc}\p{Cf}]/gu, ' ').trim();
+  if (!safe || /^(?:IDLE_TIMEOUT|failed|Turn failed|Cursor turn failed|interrupted|cancelled|canceled)$/i.test(safe)) return '';
+  return Array.from(safe).slice(0, 320).join('');
+}
 function describe(text, status) {
   if (text.includes('IDLE_TIMEOUT')) return '连续 15 分钟没有执行事件，本次任务已停止。';
   if (/context.?window.?exceeded|context.?length|too many tokens|上下文过长/i.test(text) || status === 413) {
@@ -45,7 +82,8 @@ export function failure(label, error, action = '请求') {
   const standard = /\b([45]\d\d)\s+(?:unauthorized|forbidden|not found|too many requests|bad gateway|internal server error)/i.exec(text);
   const status = Number(explicit?.[1] ?? standard?.[1]);
   const code = status ? '（HTTP ' + status + '）' : '';
-  return label + ' ' + action + '失败' + code + '。' + describe(text, status);
+  const reason = action === '消息处理或回复' ? '' : diagnostic(error);
+  return label + ' ' + action + '失败' + code + '。' + describe(text, status) + (reason ? '\n报错：' + reason : '');
 }
 
 export function collectDiagnostics(stream) {

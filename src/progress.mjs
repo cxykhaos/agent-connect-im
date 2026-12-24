@@ -29,11 +29,11 @@ function errorCode(error) {
   return http ? 'HTTP ' + http : '网络或连接异常';
 }
 
-export function progress(source, reply, report = () => {}, label = 'Codex') {
+export function progress(source, reply, report = () => {}, label = 'Codex', proactive) {
   const start = performance.now();
   const running = new Map();
   const completed = new Set();
-  const open = typeof source === 'function' ? source : undefined;
+  let open = typeof source === 'function' ? source : undefined;
   let stream = open ? undefined : source;
   let last = '正在处理请求';
   let stoppedAt;
@@ -44,6 +44,10 @@ export function progress(source, reply, report = () => {}, label = 'Codex') {
   let retries = 0;
   let nextFrameAt = start;
   let notices = 0;
+  let following = false;
+  let streamCount = 0;
+  let serial = 0;
+  let streamVersion = 0;
   let noticeAt = start + firstNoticeMs;
 
   function observe(method, item) {
@@ -76,39 +80,82 @@ export function progress(source, reply, report = () => {}, label = 'Codex') {
     try { report(message); } catch {}
   }
 
+  // /状态 refreshes the reply window without resetting task time or tool counts.
+  function follow(nextSource, nextReply, nextProactive) {
+    if (stoppedAt !== undefined) return nextReply(status());
+    following = true;
+    reply = nextReply;
+    proactive = nextProactive;
+    open = nextSource || open;
+    notices = 0;
+    streamCount = 0;
+    serial++;
+    nextFrameAt = noticeAt = performance.now();
+    return refresh();
+  }
+
   async function sendNotice(now) {
     if (now < noticeAt) return;
-    notices++;
-    const lastNotice = notices >= 2 || accepted.length > 0;
-    if (lastNotice) clearInterval(timer);
-    else noticeAt = now + secondNoticeMs;
-    const hint = lastNotice ? '发送 /状态 可查看最新进度。' : '任务仍在进行时，30 秒后再更新。';
+    const limited = source && notices + streamCount >= 2;
+    if ((!following && notices >= 2) || (limited && !(following && proactive))) return;
+    const send = limited ? proactive : reply;
+    if (!limited) notices++;
+    noticeAt = now + (limited ? 60000 : secondNoticeMs);
+    const lastNotice = notices >= 2 || (source && streamCount);
+    const hint = lastNotice ? '\n发送 /状态 继续自动更新。' : '\n任务仍在进行时，30 秒后再更新。';
     try {
-      await reply(status() + '\n' + hint);
+      await send(status() + (following ? '' : hint));
     } catch (error) {
       log('进度消息发送失败 · ' + errorCode(error));
     }
   }
 
-  async function update() {
+  async function update(version) {
     const now = performance.now();
+    if (ordinary && following && open && version !== streamVersion) {
+      stream = undefined;
+      accepted = '';
+      ordinary = false;
+      retries = 0;
+    }
     if (ordinary) return sendNotice(now);
-    if (accepted.length > 750 || now < nextFrameAt) return;
+    if (now < nextFrameAt) return;
+    if (accepted.length > 750) {
+      try { await stream.complete(); } catch { stream.cancel?.(); }
+      stream = undefined;
+      accepted = '';
+      if (!open || streamCount >= replyLimit - 1) {
+        ordinary = true;
+        return sendNotice(now);
+      }
+    }
     try {
-      stream ??= open();
+      if (!stream) {
+        streamVersion = version;
+        stream = open();
+      }
       // QQ only renders updates which extend the previously accepted text.
       const activity = running.size ? '正在' + [...running.values()].at(-1) : '分析中';
       const line = summary() + ' · ' + activity;
-      const next = accepted ? accepted + '\n' + line : label + ' 正在处理';
+      const next = accepted ? accepted + '\n' + line : status();
       await stream.update(next);
+      if (!accepted && version === serial) streamCount++;
       accepted = next;
       frames++;
       retries = 0;
-      const interval = frames < 5 ? 4000 : frames < 10 ? 15000 : 60000;
+      const interval = frames < 5 ? 4000 : (following || frames < 10) ? 15000 : 60000;
       nextFrameAt = performance.now() + interval;
       noticeAt = performance.now() + firstNoticeMs;
       log('流式进度 · ' + summary());
     } catch (error) {
+      if (streamVersion !== serial && open && stoppedAt === undefined) {
+        stream?.cancel?.();
+        stream = undefined;
+        accepted = '';
+        retries = 0;
+        nextFrameAt = performance.now();
+        return;
+      }
       const http = Number(error?.httpStatus ?? error?.status);
       const code = Number(error?.bizCode ?? error?.err_code ?? error?.code);
       const limited = http === 429 || code === 429 || code === 50002;
@@ -124,6 +171,7 @@ export function progress(source, reply, report = () => {}, label = 'Codex') {
         return;
       }
       ordinary = true;
+      if (following) noticeAt = performance.now();
       stream?.cancel?.();
       log('改用普通进度消息 · ' + errorCode(error));
       if (stoppedAt === undefined) await sendNotice(performance.now());
@@ -131,8 +179,16 @@ export function progress(source, reply, report = () => {}, label = 'Codex') {
   }
 
   function refresh() {
-    if (pending || stoppedAt !== undefined) return;
-    pending = update().finally(() => { pending = undefined; });
+    if (pending || stoppedAt !== undefined) return pending;
+    const version = serial;
+    pending = update(version).finally(() => {
+      pending = undefined;
+      if (version !== serial && stoppedAt === undefined) {
+        nextFrameAt = noticeAt = performance.now();
+        return refresh();
+      }
+    });
+    return pending;
   }
 
   function stop() {
@@ -143,7 +199,7 @@ export function progress(source, reply, report = () => {}, label = 'Codex') {
   async function finish() {
     stop();
     await pending;
-    if (ordinary || !stream) return false;
+    if (ordinary || !stream || !accepted) return false;
     try {
       await stream.update(accepted + '\n' + summary() + ' · 处理结束');
       await stream.complete();
@@ -156,18 +212,24 @@ export function progress(source, reply, report = () => {}, label = 'Codex') {
     }
   }
 
-  async function sendResult(visible) {
+  async function sendResult(visible, attachments = 0) {
     const parts = Array.from(visible || label + ' 未返回文本。');
     await finish();
-    const available = Math.max(1, replyLimit - notices - Number(Boolean(accepted)));
+    const available = Math.max(1, replyLimit - notices - streamCount - attachments);
     const size = source ? Math.max(920, Math.ceil(parts.length / available)) : 920;
     for (let i = 0; i < parts.length; i += size) {
       const prefix = i === 0 ? summary() + '\n' : '';
-      await reply(prefix + parts.slice(i, i + size).join(''));
+      const text = prefix + parts.slice(i, i + size).join('');
+      try {
+        await reply(text);
+      } catch (error) {
+        if (!proactive) throw error;
+        await proactive(text);
+      }
     }
   }
 
   const timer = setInterval(refresh, 1000);
   refresh();
-  return { observe, status, finish, summary, sendResult, stop };
+  return { observe, status, follow, finish, summary, sendResult, stop };
 }

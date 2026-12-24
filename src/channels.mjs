@@ -27,6 +27,7 @@ export function qqMessage(bot, msg) {
     sender: msg.author?.id || msg.senderId, id: msg.messageId,
     content: msg.content, attachments: msg.attachments?.map(qqAttachment), msgElements: msg.msgElements,
     replyTarget: target, reply: text => bot.sendText(target, text),
+    proactive: text => bot.sendText({ scope: 'c2c', targetId: target.targetId }, text),
     openStream: target?.msgId ? () => bot.openStream({ target }) : undefined
   };
 }
