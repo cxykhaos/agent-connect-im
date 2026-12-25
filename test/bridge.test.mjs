@@ -90,6 +90,44 @@ test('a delayed result delivery does not swallow the next message', async t => {
   assert.match(replies[0], /result second/);
 });
 
+test('QQ resumes only unconfirmed segments with a fresh reply window', async t => {
+  const answer = '进度🎸'.repeat(1800);
+  let runs = 0;
+  const { send, replies } = chat(t, { answer: async () => { runs++; return answer; } });
+  const segments = [];
+  const denied = () => { throw Object.assign(Error('denied'), { httpStatus: 403 }); };
+  await send('test', {
+    reply: text => {
+      if (segments.length) denied();
+      segments.push(text);
+    },
+    proactive: denied
+  });
+  assert.equal(segments.length, 1);
+  await send('/续发', { sender: 'other' });
+  assert.deepEqual(replies, []);
+  const deliver = text => segments.push(text);
+  await send('/续发', { reply: deliver, proactive: deliver });
+  assert.equal(runs, 1);
+  assert.ok(segments.every(text => Array.from(text).length <= 920));
+  assert.equal(segments.join('').split('\n').slice(1).join('\n'), answer);
+  await send('/续发');
+  assert.match(replies[0], /没有待续发/);
+});
+
+test('QQ status recovers blocked pushes and /new clears pending replies', async t => {
+  const { send, replies } = chat(t, { answer: async () => '长'.repeat(4600) });
+  const blocked = { proactive: () => { throw { httpStatus: 403 }; } };
+  await send('first', blocked);
+  assert.match(replies.at(-1), /续发/);
+  await send('/状态');
+  assert.equal(replies.join('').match(/长/g).length, 4600);
+  await send('second', blocked);
+  await send('/new');
+  await send('/续发');
+  assert.match(replies.at(-1), /没有待续发/);
+});
+
 test('compaction uses the saved conversation and /new resets it', async t => {
   const requests = [];
   const { send, replies } = chat(t, { answer: async input => { requests.push(input); return '已压缩'; } });

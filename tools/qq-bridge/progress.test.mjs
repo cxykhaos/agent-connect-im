@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { progress } from './progress.mjs';
+import { qqDelivery } from '../../src/qq-delivery.mjs';
 
 function clock(t) {
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: 1_000_000 });
@@ -207,6 +208,38 @@ test('手动查询与慢推送串行交接，新回复保留已执行步数', as
   await Promise.all([handoff, result]);
   assert.equal(events[2], '新流结束');
   assert.match(events[3], /已处理$/);
+});
+
+test('流式请求无响应时取消进度，最终回复仍可发送', async t => {
+  const tick = clock(t);
+  const sent = [];
+  const stream = { update: () => new Promise(() => {}), cancel: () => sent.push('cancel') };
+  const task = progress(stream, text => sent.push(text), undefined, 'Codex', assert.fail, qqDelivery());
+  const done = task.sendResult('已完成');
+  await tick(46);
+  await done;
+  assert.equal(sent[0], 'cancel');
+  assert.match(sent[1], /已完成$/);
+});
+
+test('普通和主动发送均遇到临时故障时只重试当前分段', async t => {
+  const tick = clock(t);
+  const replies = [];
+  let attempts = 0;
+  const send = text => {
+    attempts++;
+    if (attempts === 2 || attempts === 3) throw { httpStatus: 503 };
+    replies.push(text);
+  };
+  const delivery = qqDelivery();
+  const answer = '段落🎸'.repeat(1800);
+  const task = progress(undefined, send, undefined, 'Codex', send, delivery);
+  const done = task.sendResult(answer);
+  await tick(3);
+  await done;
+  assert.equal(attempts, replies.length + 2);
+  assert.equal(replies.join('').split('\n')[1], answer);
+  assert.equal(delivery.pending, false);
 });
 
 test('普通回复过期和主动进度失败后仍可发送最终结果', async t => {

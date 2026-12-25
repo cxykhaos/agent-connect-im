@@ -4,10 +4,12 @@ import { cursorConversation, runCursor } from './cursor.mjs';
 import { optionsFor, controls } from './controls.mjs';
 import { attachmentFailure, incoming, receiveFiles } from './inbox.mjs';
 import { progress } from './progress.mjs';
+import { qqDelivery } from './qq-delivery.mjs';
 
 export function handler({ agent = 'codex', project, channel, binding, saveOwner, media, allowFullAccess = false, report, answer }) {
   const cursor = agent === 'cursor';
   const label = cursor ? 'Cursor' : 'Codex';
+  const delivery = channel === 'QQ' ? qqDelivery(report) : undefined;
   const config = controls({ agent, allowFullAccess, media: Boolean(media) });
   answer ??= function ask(input, settings, owner, observe, fullAccess = false, onReady) {
     const instructions = [
@@ -44,9 +46,11 @@ export function handler({ agent = 'codex', project, channel, binding, saveOwner,
     }
     if (sender !== binding.owner) return;
     const files = media ? incoming(msg) : [];
+    if (delivery && !files.length && input === '/续发') return delivery.resume(reply, msg.proactive);
     if (!files.length && input === '/状态') {
       if (compacting) return reply('正在压缩当前会话的上下文。');
       if (active) return active.follow(msg.openStream, reply, msg.proactive);
+      if (delivery?.pending) return delivery.resume(reply, msg.proactive);
       return reply(label + ' 已连接，当前没有正在执行的任务。');
     }
     if (!files.length && input === '/会话') {
@@ -84,6 +88,7 @@ export function handler({ agent = 'codex', project, channel, binding, saveOwner,
       } else {
         selectConversation({});
       }
+      delivery?.clear();
       return reply('已开始新对话。');
     }
     let prompt = fullAccess ? input.slice('/无沙箱'.length).trim() : input;
@@ -135,7 +140,7 @@ export function handler({ agent = 'codex', project, channel, binding, saveOwner,
     const ready = Promise.withResolvers();
     const turn = { ready, fullAccess, spoken };
     live = turn;
-    const current = progress(msg.openStream, reply, report, label, msg.proactive);
+    const current = progress(msg.openStream, reply, report, label, msg.proactive, delivery);
     active = current;
     let output;
     try {
@@ -149,8 +154,11 @@ export function handler({ agent = 'codex', project, channel, binding, saveOwner,
       active = undefined;
     }
     // Sending an IM reply can outlive the turn. New requests must start a fresh turn.
-    const chars = Array.from(output.trim());
-    const visible = chars.slice(0, 3600).join('') + (chars.length > 3600 ? '…（已截断）' : '');
+    let visible = output.trim();
+    if (!delivery && visible.length > 3600) {
+      const chars = Array.from(visible);
+      if (chars.length > 3600) visible = chars.slice(0, 3600).join('') + '…（已截断）';
+    }
     await current.sendResult(visible);
     if (turn.spoken && visible) {
       const speech = visible.replace(/^(?:Codex|Cursor) (?:单次)?会话：[^\n]*\n/, '');

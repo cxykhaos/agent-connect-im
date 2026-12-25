@@ -1,3 +1,5 @@
+import { replyLimit, withDeadline } from '../../src/qq-delivery.mjs';
+
 const actions = new Map([
   ['fileRead', '查看项目文件'], ['fileChange', '修改文件'], ['webSearch', '搜索资料'], ['imageView', '查看图片'],
   ['imageGeneration', '生成图片'], ['mcpToolCall', '调用工具'],
@@ -18,7 +20,6 @@ function action(item) {
 }
 
 // Keep two passive replies for the final response and an attachment.
-const replyLimit = 4;
 const progressLimit = replyLimit - 2;
 const heartbeatMs = 30000;
 const streamLimit = 920;
@@ -40,7 +41,7 @@ function channel(source, reply, proactive) {
   };
 }
 
-export function progress(source, reply, report = () => {}, label = 'Codex', proactive) {
+export function progress(source, reply, report = () => {}, label = 'Codex', proactive, delivery) {
   const start = performance.now();
   const running = new Map();
   const completed = new Set();
@@ -113,7 +114,7 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
     if (passive) target.used++;
     const note = latest;
     try {
-      await send(status(note === delivered ? '' : note));
+      await withDeadline(send(status(note === delivered ? '' : note)));
       delivered = note;
       log('已发送进度 · ' + summary());
     } catch (error) {
@@ -136,7 +137,7 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
       return false;
     }
     try {
-      await stream.complete();
+      await withDeadline(stream.complete());
       return true;
     } catch (error) {
       stream.cancel?.();
@@ -162,7 +163,7 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
     const next = target.accepted ? target.accepted + '\n' + line : status();
     try {
       target.stream ??= target.open();
-      await target.stream.update(next);
+      await withDeadline(target.stream.update(next));
       if (!target.accepted) target.used++;
       target.accepted = next;
       delivered = note;
@@ -171,6 +172,15 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
       scheduleNote(target);
       log('流式进度 · ' + summary());
     } catch (error) {
+      if (error?.message === 'QQ_TIMEOUT') {
+        target.stream?.cancel?.();
+        target.stream = undefined;
+        target.accepted = '';
+        target.ordinary = true;
+        target.nextAt = performance.now();
+        log('流式进度超时，改用普通消息');
+        return;
+      }
       if (stoppedAt !== undefined || current !== target) return;
       const http = Number(error?.httpStatus ?? error?.status);
       const code = Number(error?.bizCode ?? error?.err_code ?? error?.code);
@@ -233,8 +243,12 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
   }
 
   async function sendResult(visible, attachments = 0) {
-    const parts = Array.from(visible || label + ' 未返回文本。');
+    const result = visible || label + ' 未返回文本。';
     await finish();
+    if (delivery) {
+      return delivery.send(summary() + '\n' + result, current.reply, current.proactive, current.used + attachments);
+    }
+    const parts = Array.from(result);
     const available = Math.max(1, replyLimit - current.used - attachments);
     const size = Math.max(920, Math.ceil(parts.length / available));
     for (let i = 0; i < parts.length; i += size) {

@@ -1,3 +1,5 @@
+import { replyLimit, withDeadline } from './qq-delivery.mjs';
+
 const actions = new Map([
   ['fileRead', '查看项目文件'], ['fileChange', '修改文件'], ['webSearch', '搜索资料'], ['imageView', '查看图片'],
   ['imageGeneration', '生成图片'], ['mcpToolCall', '调用工具'],
@@ -18,7 +20,6 @@ function action(item) {
 }
 
 // 对应 QQ SDK 的 ReplyLimiter 默认值。进度最多占两个回复名额。
-const replyLimit = 4;
 const firstNoticeMs = 8000;
 const secondNoticeMs = 30000;
 
@@ -29,7 +30,7 @@ function errorCode(error) {
   return http ? 'HTTP ' + http : '网络或连接异常';
 }
 
-export function progress(source, reply, report = () => {}, label = 'Codex', proactive) {
+export function progress(source, reply, report = () => {}, label = 'Codex', proactive, delivery) {
   const start = performance.now();
   const running = new Map();
   const completed = new Set();
@@ -96,15 +97,17 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
 
   async function sendNotice(now) {
     if (now < noticeAt) return;
-    const limited = source && notices + streamCount >= 2;
-    if ((!following && notices >= 2) || (limited && !(following && proactive))) return;
+    const limited = (source || proactive) && notices + streamCount >= 2;
+    if (limited && !proactive) return;
+    if (!following && !proactive && notices >= 2) return;
     const send = limited ? proactive : reply;
     if (!limited) notices++;
     noticeAt = now + (limited ? 60000 : secondNoticeMs);
     const lastNotice = notices >= 2 || (source && streamCount);
     const hint = lastNotice ? '\n发送 /状态 继续自动更新。' : '\n任务仍在进行时，30 秒后再更新。';
     try {
-      await send(status() + (following ? '' : hint));
+      const request = send(status() + (following || proactive ? '' : hint));
+      await (delivery ? withDeadline(request) : request);
     } catch (error) {
       log('进度消息发送失败 · ' + errorCode(error));
     }
@@ -121,7 +124,7 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
     if (ordinary) return sendNotice(now);
     if (now < nextFrameAt) return;
     if (accepted.length > 750) {
-      try { await stream.complete(); } catch { stream.cancel?.(); }
+      try { await withDeadline(stream.complete()); } catch { stream.cancel?.(); }
       stream = undefined;
       accepted = '';
       if (!open || streamCount >= replyLimit - 1) {
@@ -138,7 +141,7 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
       const activity = running.size ? '正在' + [...running.values()].at(-1) : '分析中';
       const line = summary() + ' · ' + activity;
       const next = accepted ? accepted + '\n' + line : status();
-      await stream.update(next);
+      await withDeadline(stream.update(next));
       if (!accepted && version === serial) streamCount++;
       accepted = next;
       frames++;
@@ -148,6 +151,15 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
       noticeAt = performance.now() + firstNoticeMs;
       log('流式进度 · ' + summary());
     } catch (error) {
+      if (error?.message === 'QQ_TIMEOUT') {
+        stream?.cancel?.();
+        stream = undefined;
+        accepted = '';
+        ordinary = true;
+        noticeAt = performance.now();
+        log('流式进度超时，改用普通消息');
+        return;
+      }
       if (streamVersion !== serial && open && stoppedAt === undefined) {
         stream?.cancel?.();
         stream = undefined;
@@ -201,8 +213,8 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
     await pending;
     if (ordinary || !stream || !accepted) return false;
     try {
-      await stream.update(accepted + '\n' + summary() + ' · 处理结束');
-      await stream.complete();
+      await withDeadline(stream.update(accepted + '\n' + summary() + ' · 处理结束'));
+      await withDeadline(stream.complete());
       log('QQ 已接受进度汇总 · ' + summary());
       return true;
     } catch (error) {
@@ -213,8 +225,12 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
   }
 
   async function sendResult(visible, attachments = 0) {
-    const parts = Array.from(visible || label + ' 未返回文本。');
+    const result = visible || label + ' 未返回文本。';
     await finish();
+    if (delivery && (proactive || source)) {
+      return delivery.send(summary() + '\n' + result, reply, proactive, notices + streamCount + attachments);
+    }
+    const parts = Array.from(result);
     const available = Math.max(1, replyLimit - notices - streamCount - attachments);
     const size = source ? Math.max(920, Math.ceil(parts.length / available)) : 920;
     for (let i = 0; i < parts.length; i += size) {
