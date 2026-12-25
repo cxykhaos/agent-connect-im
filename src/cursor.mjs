@@ -23,16 +23,15 @@ function asText(input) {
 }
 
 export async function runCursor(options) {
-  const { settings, input, owner, fullAccess, channel, onReady } = options;
+  const { settings, input, owner, fullAccess, channel, onReady, signal } = options;
   const state = conversation('cursor');
   const saved = cursorConversation(settings.permission, state);
-  let previous = !fullAccess && saved.owner === owner ? saved.threadId : undefined;
+  let previous = saved.owner === owner ? saved.threadId : undefined;
   let name = saved.name;
   function save(threadId) {
     if (previous !== threadId) name = channel + ' · Cursor · ' + new Date().toLocaleString('zh-CN');
     previous = threadId;
-    if (fullAccess) return;
-    const sessions = { ...state.sessions, [settings.permission]: { owner, threadId, name } };
+    const sessions = { ...state.sessions, [settings.permission]: { owner, threadId, name, fullAccess } };
     selectConversation({ sessions }, 'cursor');
   }
   if (input === compactContext) {
@@ -50,7 +49,7 @@ export async function runCursor(options) {
   let controller = new AbortController();
   let closed = false;
   onReady?.(extra => {
-    if (closed) return false;
+    if (closed || signal?.aborted) return false;
     messages.push(asText(extra));
     controller.abort();
     return true;
@@ -60,11 +59,11 @@ export async function runCursor(options) {
       const prompt = messages.length === 1 ? messages[0] :
         '上一轮已中断。请核对已执行的操作，避免重复，结合以下原请求和补充要求继续。\n' + messages.join('\n补充要求：');
       const result = await execute(options, previous, prompt, controller.signal, save);
+      signal?.throwIfAborted();
       if (controller.signal.aborted) {
         controller = new AbortController();
         continue;
       }
-      if (fullAccess) return 'Cursor 单次会话：' + previous + '\n' + result.text;
       const prefix = original === previous ? '' : 'Cursor 会话：' + name + '\n';
       return prefix + result.text;
     }
@@ -73,7 +72,9 @@ export async function runCursor(options) {
   }
 }
 
-async function execute({ project, settings, instructions, observe, fullAccess }, previous, text, signal, onInit) {
+async function execute({ project, settings, instructions, observe, fullAccess, signal: stop }, previous, text, restart, onInit) {
+  const signal = restart && stop ? AbortSignal.any([restart, stop]) : restart ?? stop;
+  signal?.throwIfAborted();
   const args = ['--print', '--output-format', 'stream-json', '--workspace', project];
   if (previous) args.push('--resume', previous);
   if (settings.model !== '默认') args.push('--model', settings.model);
@@ -133,6 +134,7 @@ async function execute({ project, settings, instructions, observe, fullAccess },
       if (event.type === 'result') result = event;
     }
     const code = await exited;
+    stop?.throwIfAborted();
     if (signal?.aborted) return;
     if (timedOut) throw Error('IDLE_TIMEOUT');
     if (startupError) throw startupError;

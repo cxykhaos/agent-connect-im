@@ -94,6 +94,12 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
     return label + ' · ' + summary() + '\n' + (note ? note + '\n' : '') + activity();
   }
 
+  function restart() {
+    running.clear();
+    last = '正在继续处理任务';
+    latest = delivered = '';
+  }
+
   function log(message) {
     try { report(message); } catch {}
   }
@@ -112,9 +118,11 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
       return;
     }
     if (passive) target.used++;
-    const note = latest;
+    const note = target.snapshot ? target.snapshotNote : latest;
     try {
-      await withDeadline(send(status(note === delivered ? '' : note)));
+      const text = target.snapshot || status(note === delivered ? '' : note);
+      await withDeadline(send(text));
+      target.snapshot = undefined;
       delivered = note;
       log('已发送进度 · ' + summary());
     } catch (error) {
@@ -159,19 +167,26 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
         return sendNotice(target);
       }
     }
-    const note = latest;
-    const next = target.accepted ? target.accepted + '\n' + line : status();
+    const note = target.snapshot ? target.snapshotNote : latest;
+    const next = target.accepted ? target.accepted + '\n' + line : target.snapshot || status();
     try {
       target.stream ??= target.open();
       await withDeadline(target.stream.update(next));
       if (!target.accepted) target.used++;
       target.accepted = next;
+      target.snapshot = undefined;
       delivered = note;
       target.retries = 0;
       target.nextAt = performance.now() + heartbeatMs;
       scheduleNote(target);
       log('流式进度 · ' + summary());
     } catch (error) {
+      if (target.snapshot) {
+        target.stream?.cancel?.();
+        target.stream = undefined;
+        target.ordinary = true;
+        return sendNotice(target);
+      }
       if (error?.message === 'QQ_TIMEOUT') {
         target.stream?.cancel?.();
         target.stream = undefined;
@@ -217,15 +232,21 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
   }
 
   // /状态 is an optional immediate refresh. Serialize handoff with any in-flight frame.
-  function follow(nextSource, nextReply, nextProactive) {
-    if (stoppedAt !== undefined) return nextReply(status());
+  function follow(nextSource, nextReply, nextProactive, heading) {
+    const snapshot = heading && heading + '\n' + status();
+    if (stoppedAt !== undefined) return nextReply(snapshot || status());
     const previous = current;
     const next = channel(nextSource, nextReply, nextProactive);
+    next.snapshot = snapshot;
+    next.snapshotNote = latest;
     next.nextAt = performance.now();
     current = next;
     return track(Promise.resolve(pending).then(async () => {
       await closeStream(previous);
-      if (current !== next || stoppedAt !== undefined) return;
+      if (current !== next || stoppedAt !== undefined) {
+        if (snapshot) return sendNotice(next);
+        return;
+      }
       delivered = '';
       await update(next);
     }));
@@ -265,5 +286,5 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
 
   const timer = setInterval(refresh, 1000);
   refresh();
-  return { observe, status, follow, finish, summary, sendResult, stop };
+  return { observe, status, follow, finish, summary, sendResult, stop, restart };
 }

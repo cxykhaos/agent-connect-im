@@ -210,6 +210,31 @@ test('手动查询与慢推送串行交接，新回复保留已执行步数', as
   assert.match(events[3], /已处理$/);
 });
 
+test('每次追加都生成新的状态消息，并在最后一条消息续更和发送结果', async t => {
+  const tick = clock(t);
+  const updates = [], replies = [];
+  const open = () => {
+    const frames = [];
+    updates.push(frames);
+    return { update: text => frames.push(text), complete: () => frames.push('done') };
+  };
+  const task = progress(open, assert.fail);
+  task.observe('item/completed', { type: 'fileRead', id: '1' });
+  commentary(task, '2', '正在核对计算结果。');
+  await tick(6);
+  await task.follow(open, assert.fail, undefined, '已追加');
+  await task.follow(open, text => replies.push(text), undefined, '已追加');
+  await tick(31);
+  await task.sendResult('完成');
+  assert.equal(updates.length, 3);
+  for (const frames of updates.slice(1)) {
+    assert.match(frames[0], /已追加.*00:06.*已执行 1 步.*核对计算结果.*查看项目文件/s);
+    assert.equal(frames.at(-1), 'done');
+  }
+  assert.match(updates[2][1], /00:36/);
+  assert.match(replies[0], /完成$/);
+});
+
 test('流式请求无响应时取消进度，最终回复仍可发送', async t => {
   const tick = clock(t);
   const sent = [];

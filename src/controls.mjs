@@ -22,7 +22,7 @@ export function optionsFor(project, settings, fullAccess = false) {
   return options;
 }
 
-export function controls({ allowFullAccess = false, media = false, agent = 'codex', path = agent === 'cursor' ? 'cursor-preferences.json' : 'preferences.json' } = {}) {
+export function controls({ allowFullAccess = true, media = false, agent = 'codex', path = agent === 'cursor' ? 'cursor-preferences.json' : 'preferences.json' } = {}) {
   let settings = defaults;
   try {
     const saved = JSON.parse(readFileSync(path, 'utf8'));
@@ -32,12 +32,13 @@ export function controls({ allowFullAccess = false, media = false, agent = 'code
     if (err.code !== 'ENOENT') settings = { ...defaults, permission: '只读' };
   }
   const codex = agent === 'codex';
-  const status = () => (codex ? 'Codex' : 'Cursor') + '｜权限 ' + settings.permission + '｜模型 ' + settings.model +
+  const status = () => (codex ? 'Codex' : 'Cursor') + '｜沙箱设置 ' + settings.permission + '｜模型 ' + settings.model +
     (codex ? '｜思考 ' + settings.effort : '');
   const help = [
     '/状态 查询进度', '/会话 查看会话名称和编号', '/压缩 或 /compact 压缩上下文',
     '/new 开始新会话', '/权限 只读|项目', '/模型 模型ID|默认', codex && '/思考 低|中|高|极高|Ultra|默认',
-    allowFullAccess && '/无沙箱 任务内容（仅本条）',
+    '/中断 停止当前任务，保留会话',
+    allowFullAccess && '/无沙箱 或 /沙箱 切换当前会话权限，可附任务内容',
     media && '/图片、/文件、/语音 + 路径\n/朗读 文字 或 /语音回复 问题', '/设置 重置'
   ].filter(Boolean).join('\n');
   return {

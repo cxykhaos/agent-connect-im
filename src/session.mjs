@@ -20,6 +20,19 @@ export function selectConversation(state, agent = 'codex') {
   renameSync(path + '.tmp', path);
 }
 
+// Store access on the selected conversation, never in global preferences.
+export function setAccess(agent, permission, owner, fullAccess) {
+  const state = conversation(agent);
+  const current = agent === 'cursor' ? state.sessions?.[permission] : state;
+  const saved = current?.owner === owner ? current : { owner };
+  const updated = { ...saved, fullAccess };
+  if (agent === 'cursor') {
+    selectConversation({ sessions: { ...state.sessions, [permission]: updated } }, agent);
+  } else {
+    selectConversation(updated);
+  }
+}
+
 async function compactThread(threadId, request, next) {
   // The RPC acknowledges scheduling. Only the completed turn confirms compaction.
   await request('thread/compact/start', { threadId });
@@ -40,14 +53,16 @@ async function compactThread(threadId, request, next) {
   }
 }
 
-export async function runTurn(project, options, input, owner, instructions, observe, onReady, channel) {
+export async function runTurn(project, options, input, owner, instructions, observe, onReady, channel, signal, bin = process.env.CODEX_BIN || 'codex') {
+  signal?.throwIfAborted();
   const saved = conversation();
   const previous = saved.owner === owner ? saved.threadId : undefined;
   if (input === compactContext && !previous) return '当前还没有会话可压缩。';
-  const child = spawn(process.env.CODEX_BIN || 'codex', ['app-server'], {
+  const child = spawn(bin, ['app-server'], {
     cwd: project, stdio: ['pipe', 'pipe', 'pipe']
   });
   const diagnostics = collectDiagnostics(child.stderr);
+  const exited = new Promise(resolve => child.once('close', resolve));
   let startupError;
   let timedOut = false;
   const idle = setTimeout(() => {
@@ -63,6 +78,17 @@ export async function runTurn(project, options, input, owner, instructions, obse
   let sequence = 0;
   const steering = new Map();
   let closed = false;
+  let target;
+  let forceKill;
+  function interrupt() {
+    if (target && !closed) {
+      child.stdin.write(JSON.stringify({ id: ++sequence, method: 'turn/interrupt', params: target }) + '\n');
+    } else {
+      child.kill();
+    }
+    forceKill = setTimeout(() => child.kill('SIGKILL'), 5000);
+  }
+  signal?.addEventListener('abort', interrupt, { once: true });
   async function next() {
     const event = await lines.next();
     if (event.done) throw startupError ?? Error('Codex disconnected', { cause: diagnostics() });
@@ -74,6 +100,7 @@ export async function runTurn(project, options, input, owner, instructions, obse
     return data;
   }
   async function request(method, params) {
+    signal?.throwIfAborted();
     const id = ++sequence;
     child.stdin.write(JSON.stringify({ id, method, params }) + '\n');
     while (true) {
@@ -100,20 +127,22 @@ export async function runTurn(project, options, input, owner, instructions, obse
     const threadId = thread.id;
     const created = threadId !== previous;
     const name = created ? channel + ' 私聊 · ' + new Date().toLocaleString('zh-CN', {hour12:false}) : saved.name;
+    const selected = { owner, threadId, name, fullAccess: options.sandbox === 'danger-full-access' };
     if (input === compactContext) {
       await compactThread(threadId, request, next);
       if (created) {
         await request('thread/name/set', { threadId, name }).catch(() => {});
-        selectConversation({ owner, threadId, name });
+        selectConversation(selected);
         return '已在新分支压缩上下文，接下来继续使用「' + name + '」。';
       }
       return '上下文已压缩，可以在当前会话继续聊。';
     }
     const { turn } = await request('turn/start', { threadId, input: userInput(input) });
-    if (created) selectConversation({ owner, threadId, name });
+    target = { threadId, turnId: turn.id };
+    if (created) selectConversation(selected);
     // The turn loop owns stdout, including acknowledgements for concurrent follow-ups.
     onReady?.(text => {
-      if (closed) return false;
+      if (closed || signal?.aborted) return false;
       const id = ++sequence;
       const params = { threadId, expectedTurnId: turn.id, input: userInput(text) };
       return new Promise((resolve, reject) => {
@@ -144,6 +173,7 @@ export async function runTurn(project, options, input, owner, instructions, obse
       }
       if (method === 'turn/completed' && data.turn.id === turn.id) {
         closed = true;
+        if (signal?.aborted && data.turn.status === 'interrupted') throw signal.reason;
         if (data.turn.status !== 'completed' || !result) throw Error(data.turn.status, { cause: data.turn.error });
         if (created) await request('thread/name/set', { threadId, name }).catch(() => {});
         return created ? 'Codex 会话：' + name + '\n' + result.trim() : result.trim();
@@ -154,9 +184,14 @@ export async function runTurn(project, options, input, owner, instructions, obse
     throw error;
   } finally {
     closed = true;
+    signal?.removeEventListener('abort', interrupt);
+    clearTimeout(forceKill);
     for (const { resolve } of steering.values()) resolve(false);
     clearTimeout(idle);
     child.stdin.end();
-    setTimeout(() => child.kill(), 3000).unref();
+    // Wait for the writer lock to be released before resuming the same thread.
+    const kill = setTimeout(() => child.kill('SIGKILL'), 3000);
+    await exited;
+    clearTimeout(kill);
   }
 }

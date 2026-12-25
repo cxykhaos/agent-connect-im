@@ -37,6 +37,7 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
   let open = typeof source === 'function' ? source : undefined;
   let stream = open ? undefined : source;
   let last = '正在处理请求';
+  let latest = '';
   let stoppedAt;
   let pending;
   let ordinary = !source;
@@ -53,6 +54,13 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
 
   function observe(method, item) {
     if (stoppedAt !== undefined || !item?.id || completed.has(item.id)) return;
+    if (item.type === 'agentMessage') {
+      if (method === 'item/completed' && item.phase === 'commentary' && item.text?.trim()) {
+        const chars = Array.from(item.text.trim());
+        latest = chars.length > 420 ? chars.slice(0, 419).join('') + '…' : chars.join('');
+      }
+      return;
+    }
     const label = running.get(item.id) || action(item);
     if (!label) return;
     if (method === 'item/started') running.set(item.id, label);
@@ -69,20 +77,65 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
     return '用时 ' + clock + ' · 已执行 ' + completed.size + ' 步';
   }
 
-  function status() {
+  function status(note = '') {
     let current = last;
     if (running.size) current = '正在' + [...running.values()].at(-1);
     if (running.size > 1) current += ' · ' + running.size + ' 项进行中';
     if (stoppedAt !== undefined) current = '正在发送结果';
-    return label + ' · ' + summary() + '\n' + current;
+    return label + ' · ' + summary() + '\n' + (note ? note + '\n' : '') + current;
   }
 
   function log(message) {
     try { report(message); } catch {}
   }
 
-  // /状态 refreshes the reply window without resetting task time or tool counts.
-  function follow(nextSource, nextReply, nextProactive) {
+  function restart() {
+    running.clear();
+    latest = '';
+    last = '正在继续处理任务';
+  }
+
+  // /状态 continues the active stream. An additional instruction starts a fresh message.
+  function follow(nextSource, nextReply, nextProactive, heading) {
+    if (heading) {
+      const snapshot = heading + '\n' + status(latest);
+      if (stoppedAt !== undefined) return nextReply(snapshot);
+      const job = Promise.resolve(pending).then(async () => {
+        if (stoppedAt !== undefined) return withDeadline(nextReply(snapshot));
+        if (stream && accepted && !ordinary) {
+          try { await withDeadline(stream.complete()); } catch { stream.cancel?.(); }
+        }
+        stream = undefined;
+        accepted = '';
+        open = nextSource;
+        ordinary = !open;
+        following = true;
+        reply = nextReply;
+        proactive = nextProactive;
+        notices = streamCount = retries = 0;
+        streamVersion = ++serial;
+        if (open) {
+          try {
+            stream = open();
+            await withDeadline(stream.update(snapshot));
+            accepted = snapshot;
+            streamCount++;
+            nextFrameAt = performance.now() + 15000;
+            return;
+          } catch {
+            stream?.cancel?.();
+            ordinary = true;
+          }
+        }
+        notices++;
+        noticeAt = performance.now() + secondNoticeMs;
+        await withDeadline(nextReply(snapshot));
+      }).catch(error => log('进度消息发送失败 · ' + errorCode(error))).finally(() => {
+        if (pending === job) pending = undefined;
+      });
+      pending = job;
+      return job;
+    }
     if (stoppedAt !== undefined) return nextReply(status());
     following = true;
     reply = nextReply;
@@ -193,14 +246,16 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
   function refresh() {
     if (pending || stoppedAt !== undefined) return pending;
     const version = serial;
-    pending = update(version).finally(() => {
+    const job = update(version).finally(() => {
+      if (pending !== job) return;
       pending = undefined;
       if (version !== serial && stoppedAt === undefined) {
         nextFrameAt = noticeAt = performance.now();
         return refresh();
       }
     });
-    return pending;
+    pending = job;
+    return job;
   }
 
   function stop() {
@@ -247,5 +302,5 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
 
   const timer = setInterval(refresh, 1000);
   refresh();
-  return { observe, status, follow, finish, summary, sendResult, stop };
+  return { observe, status, follow, finish, summary, sendResult, stop, restart };
 }

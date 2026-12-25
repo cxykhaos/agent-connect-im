@@ -98,7 +98,7 @@ async function main(args) {
   const createReceiver = media => handler({
     agent, project, channel: channels.get(channel), binding, media,
     saveOwner: owner => save('binding.json', { owner }),
-    allowFullAccess: process.env.IM_ALLOW_FULL_ACCESS === '1', report: console.log
+    allowFullAccess: (process.env.IM_ALLOW_FULL_ACCESS ?? '1') === '1', report: console.log
   });
   await connect(channel, credentials, project, createReceiver, {
     read: () => read('cursor.json', ''), save: value => save('cursor.json', value)
