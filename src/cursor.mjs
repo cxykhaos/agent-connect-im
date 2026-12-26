@@ -1,7 +1,7 @@
 import { collectDiagnostics } from './errors.mjs';
-import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { compactContext, conversation, selectConversation } from './session.mjs';
+import { spawnCli } from './spawn-cli.mjs';
 
 function toolItem(event) {
   const tool = event.tool_call ?? {};
@@ -84,7 +84,10 @@ async function execute({ project, settings, instructions, observe, fullAccess, s
     args.push('--sandbox', 'enabled');
     if (settings.permission !== '项目') args.push('--mode', 'ask');
   }
-  const child = spawn(process.env.CURSOR_BIN || 'cursor-agent', args, {
+  const prompt = instructions + '\n\n' + text;
+  // Windows batch shims can drop stdin, so print mode also receives the prompt as an argument.
+  if (prompt.length <= 24000) args.push('--', prompt);
+  const child = spawnCli(process.env.CURSOR_BIN || 'cursor-agent', args, {
     cwd: project, stdio: ['pipe', 'pipe', 'pipe']
   });
   const diagnostics = collectDiagnostics(child.stderr);
@@ -110,7 +113,7 @@ async function execute({ project, settings, instructions, observe, fullAccess, s
   }, 15 * 60 * 1000);
   const lines = createInterface({ input: child.stdout });
   child.stdin.on('error', () => child.kill());
-  child.stdin.end(instructions + '\n\n' + text + '\n');
+  child.stdin.end(prompt + '\n');
   let result;
   let threadId;
   try {

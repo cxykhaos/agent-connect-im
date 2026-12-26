@@ -1,4 +1,3 @@
-import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
@@ -6,6 +5,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { handler } from './bridge.mjs';
 import { connect, login } from './channels.mjs';
+import { cliVersion } from './spawn-cli.mjs';
 
 const usage = '用法：npm start -- <qq|weixin|feishu|wecom> <项目目录> [--agent codex|cursor] [--login]\n' +
   'QQ 和微信支持扫码，--login 可重新扫码。飞书和企业微信的环境变量见 README。';
@@ -67,7 +67,7 @@ async function main(args) {
   const env = fromEnvironment(channel);
   const variable = agent === 'cursor' ? 'CURSOR_BIN' : 'CODEX_BIN';
   const bin = process.env[variable] || (agent === 'cursor' ? 'cursor-agent' : 'codex');
-  if (spawnSync(bin, ['--version'], { stdio: 'ignore', timeout: 10000 }).status !== 0) {
+  if (cliVersion(bin).status !== 0) {
     return fail('无法启动 ' + agent + '。请检查 PATH 或设置 ' + variable + ' 为可执行文件的绝对路径。');
   }
   const root = resolve(process.env.IM_STATE_DIR || join(homedir(), '.agent-connect-im'));

@@ -1,6 +1,6 @@
 import { collectDiagnostics } from './errors.mjs';
-import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
+import { spawnCli } from './spawn-cli.mjs';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 
 function statePath(agent) {
@@ -58,7 +58,7 @@ export async function runTurn(project, options, input, owner, instructions, obse
   const saved = conversation();
   const previous = saved.owner === owner ? saved.threadId : undefined;
   if (input === compactContext && !previous) return '当前还没有会话可压缩。';
-  const child = spawn(bin, ['app-server'], {
+  const child = spawnCli(bin, ['app-server'], {
     cwd: project, stdio: ['pipe', 'pipe', 'pipe']
   });
   const diagnostics = collectDiagnostics(child.stderr);
