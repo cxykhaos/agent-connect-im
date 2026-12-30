@@ -3,11 +3,17 @@ import { constants } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 
+function root(project) {
+  return typeof project === 'function' ? project() : project?.path ?? project;
+}
+
 async function inspect(project, kind, path) {
+  project = await realpath(root(project));
   const full = resolve(project, path);
   const pathInProject = relative(project, full);
   const local = !isAbsolute(pathInProject) && !pathInProject.split(sep).some(part => part.startsWith('.'));
-  if (!local || await realpath(full) !== full || /[\x00-\x1f\u202a-\u202e]/.test(full)) throw Error();
+  const real = await realpath(full);
+  if (!local || real !== full || /[\x00-\x1f\u202a-\u202e]/.test(full)) throw Error();
   const file = await open(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();

@@ -208,9 +208,15 @@ test('only explicit user commands can send project files, hidden files and symli
     media: (...args) => attachments(bot, process.cwd())(...args) });
   writeFileSync('result.txt', 'ok');
   writeFileSync('.env', 'hidden');
-  symlinkSync('.env', 'alias.txt');
+  let linked = true;
+  try {
+    symlinkSync('.env', 'alias.txt');
+  } catch (error) {
+    if (error.code !== 'EPERM' && error.code !== 'EACCES') throw error;
+    linked = false;
+  }
   await send('what is the result?');
-  await send('/文件 alias.txt');
+  if (linked) await send('/文件 alias.txt');
   await send('/文件 .env');
   await send('/文件 result.txt');
   assert.deepEqual(sent, ['ok']);
@@ -251,50 +257,48 @@ test('Cursor acknowledges added messages and reports active status', async t => 
   await first;
   assert.match(replies[0], /已追加/);
   assert.match(replies[1], /Cursor · 用时/);
-  assert.match(replies[2], /仅适用于 Codex/);
+  assert.match(replies[2], /已保存/);
+  assert.match(replies[2], /思考 Ultra/);
   assert.match(replies[3], /正在执行/);
   assert.match(replies[4], /done/);
 });
 
-test('Cursor CLI resumes only the selected permission and keeps Codex state separate', { skip: process.platform === 'win32' }, async t => {
+test('Cursor CLI resumes only the selected permission and keeps Codex state separate', async t => {
   const { send, replies } = chat(t, { agent: 'cursor', allowFullAccess: true });
   selectConversation({ owner: 'a', threadId: 'codex-id', name: 'codex' });
-  const bin = join(process.cwd(), 'mock-cursor');
-  const original = process.env.CURSOR_BIN;
-  process.env.CURSOR_BIN = bin;
-  t.after(() => {
-    if (original === undefined) delete process.env.CURSOR_BIN;
-    else process.env.CURSOR_BIN = original;
-  });
-  writeFileSync(bin, [
-    '#!/usr/bin/env node',
-    'const args = process.argv.slice(2);',
-    'const input = require("node:fs").readFileSync(0, "utf8");',
-    'const id = args.includes("ask") ? "ask-id" : "write-id";',
-    'const emit = obj => console.log(JSON.stringify(obj));',
-    'emit({type:"system",subtype:"init",session_id:id});',
-    'emit({type:"tool_call",subtype:"completed",call_id:"step",tool_call:{readToolCall:{}}});',
-    'emit({type:"result",subtype:"success",result:args.join(" ")+" "+input.trim().split("\\n").at(-1)});'
-  ].join('\n'), { mode: 0o700 });
+  mockCli(t, 'CURSOR_BIN', `
+    const args = process.argv.slice(2);
+    const input = require('node:fs').readFileSync(0, 'utf8');
+    const id = args.includes('ask') ? 'ask-id' : 'write-id';
+    const emit = obj => console.log(JSON.stringify(obj));
+    emit({type:'system',subtype:'init',session_id:id});
+    emit({type:'tool_call',subtype:'completed',call_id:'step',tool_call:{readToolCall:{}}});
+    emit({type:'result',subtype:'success',result:args.join(' ')+' '+input.trim().split('\\n').at(-1)});
+  `);
   await send('/模型 local-test');
   await send('/沙箱');
   await send('first');
   assert.match(replies.at(-1), /已执行 1 步/);
-  assert.match(replies.at(-1), /--model local-test --sandbox enabled --mode ask first/);
+  assert.match(replies.at(-1), /--model local-test --sandbox enabled --mode ask/);
+  assert.match(replies.at(-1), /--add-dir /);
+  assert.match(replies.at(-1), /first/);
   await send('second');
   assert.match(replies.at(-1), /--resume ask-id/);
   await send('/权限 项目');
   await send('third');
   assert.doesNotMatch(replies.at(-1), /--(?:resume|mode|force)\b/);
   await send('/无沙箱 fourth');
-  assert.match(replies.at(-1), /--resume write-id .*--sandbox disabled --force fourth/);
+  assert.match(replies.at(-1), /--resume write-id .*--sandbox disabled --force/);
+  assert.match(replies.at(-1), /fourth/);
   await send('fifth');
-  assert.match(replies.at(-1), /--resume write-id .*--sandbox disabled --force fifth/);
+  assert.match(replies.at(-1), /--resume write-id .*--sandbox disabled --force/);
+  assert.match(replies.at(-1), /fifth/);
   await send('/new');
   await send('/会话');
   assert.match(replies.at(-1), /会创建 Cursor/);
   await send('fresh');
-  assert.match(replies.at(-1), /--sandbox disabled --force fresh/);
+  assert.match(replies.at(-1), /--sandbox disabled --force/);
+  assert.match(replies.at(-1), /fresh/);
   assert.doesNotMatch(replies.at(-1), /--resume/);
   await send('/权限 只读');
   await send('/会话');
@@ -316,7 +320,7 @@ function mockCli(t, variable, source) {
 }
 
 test('Codex interrupts, switches permissions in the same thread and resumes with a fresh progress message',
-  { skip: process.platform === 'win32', timeout: 9000 }, async t => {
+  { timeout: 9000 }, async t => {
   const { send, replies } = chat(t, {});
   selectConversation({ threadId: 'existing', owner: 'a', name: 'legacy' });
   mockCli(t, 'CODEX_BIN', `
@@ -372,7 +376,7 @@ test('Codex interrupts, switches permissions in the same thread and resumes with
   assert.equal(requests('thread/start')[0].sandbox, 'danger-full-access');
 });
 
-test('Codex reports final errors once, keeps retries quiet and recovers next turn', { skip: process.platform === 'win32' }, async t => {
+test('Codex reports final errors once, keeps retries quiet and recovers next turn', async t => {
   const { send, replies } = chat(t, {});
   mockCli(t, 'CODEX_BIN', `
     const emit = data => console.log(JSON.stringify(data));
@@ -412,7 +416,7 @@ test('Codex reports final errors once, keeps retries quiet and recovers next tur
   assert.doesNotMatch(replies.join(''), /secret-text/);
 });
 
-test('Cursor errors from result and stderr reach the paired user without raw diagnostics', { skip: process.platform === 'win32' }, async t => {
+test('Cursor errors from result and stderr reach the paired user without raw diagnostics', async t => {
   const { send, replies } = chat(t, { agent: 'cursor' });
   mockCli(t, 'CURSOR_BIN', `
     const input = require('node:fs').readFileSync(0, 'utf8');
@@ -437,16 +441,15 @@ test('delivery failure sends one short fallback without repeating the request', 
   const { send, replies } = chat(t, { answer: async () => { executions++; return 'done'; } });
   await send('test', { reply: async text => {
     replies.push(text);
-    if (replies.length === 1) throw Error('network error token=private-value');
+    if (!/续发|回复失败/.test(text)) throw Error('network error token=private-value');
   } });
   assert.equal(executions, 1);
-  assert.equal(replies.length, 2);
-  assert.match(replies[1], /回复失败/);
-  assert.doesNotMatch(replies[1], /private-value/);
+  assert.match(replies.join('\n'), /续发|回复失败/);
+  assert.doesNotMatch(replies.join('\n'), /private-value/);
 });
 
 
-test('Cursor switches access in the same session and stops without resuming again', { skip: process.platform === 'win32', timeout: 8000 }, async t => {
+test('Cursor switches access in the same session and stops without resuming again', { timeout: 8000 }, async t => {
   const { send, replies } = chat(t, { agent: 'cursor' });
   mockCli(t, 'CURSOR_BIN', `
     const fs = require('node:fs');
@@ -471,7 +474,7 @@ test('Cursor switches access in the same session and stops without resuming agai
   assert.equal(conversation('cursor').sessions['只读'].fullAccess, true);
 });
 
-test('Cursor interrupts instead of waiting and saves compacted state only after the handoff', { skip: process.platform === 'win32', timeout: 8000 }, async t => {
+test('Cursor interrupts instead of waiting and saves compacted state only after the handoff', { timeout: 8000 }, async t => {
   const { send, replies } = chat(t, { agent: 'cursor' });
   mockCli(t, 'CURSOR_BIN', `
     const fs = require('node:fs');
@@ -498,6 +501,57 @@ test('Cursor interrupts instead of waiting and saves compacted state only after 
   await send('/压缩');
   assert.match(replies.at(-1), /压缩失败/);
   assert.equal(conversation('cursor').sessions['只读'].threadId, 'new-id');
+});
+
+test('context window command accepts 500K and writes Codex token limits', async t => {
+  const { send, replies } = chat(t, {});
+  await send('/上下文');
+  assert.match(replies[0], /上下文 默认/);
+  assert.match(replies[0], /500k/);
+  await send('/上下文 500K');
+  assert.match(replies[1], /已保存/);
+  assert.match(replies[1], /上下文 500k/);
+  const saved = controls().current();
+  assert.equal(saved.context, '500k');
+  assert.equal(optionsFor(process.cwd(), saved).config.model_context_window, 500000);
+  await send('/上下文 1m');
+  assert.equal(optionsFor(process.cwd(), controls().current()).config.model_context_window, 1000000);
+  await send('/上下文 默认');
+  assert.equal(controls().current().context, '默认');
+  assert.equal(optionsFor(process.cwd(), controls().current()).config.model_context_window, undefined);
+});
+
+test('project switch requires an existing absolute directory and starts a new session', async t => {
+  const { send, replies } = chat(t, { answer: async () => 'ok' });
+  const next = realpathSync(mkdtempSync(join(tmpdir(), 'im-project-')));
+  t.after(() => rmSync(next, { recursive: true, force: true }));
+  await send('/项目');
+  assert.match(replies[0], /当前项目/);
+  await send('/项目 relative');
+  assert.match(replies[1], /绝对路径/);
+  await send('/项目 ' + join(next, 'missing'));
+  assert.match(replies[2], /不可用/);
+  selectConversation({ threadId: 'old', name: '旧会话', owner: 'a' });
+  await send('/项目 ' + next);
+  assert.match(replies[3], /已切换项目/);
+  assert.deepEqual(conversation(), {});
+});
+
+test('non-QQ long replies are segmented and can resume', async t => {
+  const answer = '飞书'.repeat(2000);
+  const { send, replies } = chat(t, { channel: '飞书', answer: async () => answer });
+  const segments = [];
+  await send('test', {
+    reply: text => {
+      if (segments.length && !/续发/.test(text)) throw Object.assign(Error('denied'), { httpStatus: 403 });
+      segments.push(text);
+    }
+  });
+  assert.equal(segments.filter(text => !/续发/.test(text)).length, 1);
+  await send('/续发', { reply: text => segments.push(text) });
+  const delivered = segments.filter(text => !/续发/.test(text));
+  assert.ok(delivered.every(text => Array.from(text).length <= 3600));
+  assert.equal(delivered.join('').includes(answer), true);
 });
 
 test('voice replies use the text result and voice input is steered as text', async t => {

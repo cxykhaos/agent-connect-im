@@ -1,4 +1,4 @@
-const segmentSize = 920;
+const defaultSegment = 920;
 export const replyLimit = 4;
 
 function retryable(error) {
@@ -39,7 +39,7 @@ async function sendPart(text, reply, proactive, current) {
 }
 
 // One queue per paired handler. Keep only unacknowledged text, never rerun the agent.
-export function qqDelivery(report) {
+export function textDelivery(report, { segmentSize = defaultSegment, limit = replyLimit, label = '回复' } = {}) {
   const pending = [];
   let resuming = false;
   let generation = 0;
@@ -48,11 +48,11 @@ export function qqDelivery(report) {
     const version = generation;
     const current = () => version === generation;
     for (let i = 0; i < parts.length; i++) {
-      const passive = used + i < replyLimit || !proactive ? reply : undefined;
+      const passive = used + i < limit || !proactive ? reply : undefined;
       if (await sendPart(parts[i], passive, proactive, current)) continue;
       if (!current()) return;
       pending.unshift(parts.slice(i));
-      try { report?.('QQ 回复中断，待续发 ' + (parts.length - i) + ' 段'); } catch {}
+      try { report?.(label + '中断，待续发 ' + (parts.length - i) + ' 段'); } catch {}
       try { await withDeadline(reply('回复发送中断，请发 /续发 取回剩余内容。')); } catch {}
       return;
     }
@@ -83,4 +83,8 @@ export function qqDelivery(report) {
       }
     }
   };
+}
+
+export function qqDelivery(report) {
+  return textDelivery(report, { label: 'QQ 回复' });
 }

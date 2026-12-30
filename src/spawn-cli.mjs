@@ -1,20 +1,48 @@
 import { spawn, spawnSync } from 'node:child_process';
 
+function quoteWin(value) {
+  const text = String(value);
+  if (text.length && !/[ \t\n\v"]/.test(text)) return text;
+  return '"' + text.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/g, '$1$1') + '"';
+}
+
+function nodeScript(bin) {
+  return /\.(?:cjs|mjs|js)$/i.test(bin);
+}
+
 export function cliInvocation(bin, args, platform = process.platform) {
+  const script = nodeScript(bin);
+  const command = script ? process.execPath : bin;
+  const argv = script ? [bin, ...args] : [...args];
   if (platform === 'win32') {
-    return { command: process.env.ComSpec || 'cmd.exe', args: ['/d', '/s', '/c', bin, ...args] };
+    const line = [command, ...argv].map(quoteWin).join(' ');
+    return {
+      command: process.env.ComSpec || 'cmd.exe',
+      args: ['/d', '/s', '/c', '"' + line.replace(/"/g, '""') + '"'],
+      windowsVerbatimArguments: true
+    };
   }
-  return { command: bin, args };
+  return { command, args: argv };
+}
+
+function launchOptions(bin, args, extra = {}) {
+  const launch = cliInvocation(bin, args);
+  return { launch, options: { windowsHide: true, windowsVerbatimArguments: launch.windowsVerbatimArguments, ...extra } };
 }
 
 export function spawnCli(bin, args, options) {
-  const launch = cliInvocation(bin, args);
-  return spawn(launch.command, launch.args, { windowsHide: true, ...options });
+  const { launch, options: spawnOptions } = launchOptions(bin, args, options);
+  return spawn(launch.command, launch.args, spawnOptions);
 }
 
 export function cliVersion(bin) {
-  const launch = cliInvocation(bin, ['--version']);
-  return spawnSync(launch.command, launch.args, {
-    stdio: 'ignore', timeout: 10000, windowsHide: true
+  const { launch, options } = launchOptions(bin, ['--version'], { stdio: 'ignore', timeout: 10000 });
+  return spawnSync(launch.command, launch.args, options);
+}
+
+export function cliOutput(bin, args) {
+  const { launch, options } = launchOptions(bin, args, {
+    encoding: 'utf8', timeout: 30000, maxBuffer: 2_000_000
   });
+  return spawnSync(launch.command, launch.args, options);
 }

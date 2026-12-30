@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { QQBot } from '@tencent-connect/qqbot-nodejs';
 import { ILinkClient, loginWithQR, MessageType } from 'weixin-ilink';
@@ -64,7 +65,20 @@ export function wecomMessage(client, frame) {
       if (!upload.media_id) throw Error('Media upload failed');
       await client.sendMediaMessage(sender, type, upload.media_id);
     },
-    reply: text => client.sendMessage(sender, { msgtype: 'markdown', markdown: { content: text } })
+    reply: text => client.sendMessage(sender, { msgtype: 'markdown', markdown: { content: text } }),
+    openStream: () => {
+      const streamId = randomUUID();
+      let last = '';
+      return {
+        update: async text => {
+          last = text;
+          await client.replyStream(frame, streamId, text, false);
+        },
+        complete: async () => {
+          await client.replyStream(frame, streamId, last || '处理结束', true);
+        }
+      };
+    }
   };
 }
 
@@ -77,7 +91,9 @@ export function weixinMessage(client, msg) {
     direct: true, sender: msg.from_user_id, id, content,
     attachments: weixinAttachments(msg.item_list || []),
     replyTarget: (type, file) => sendWeixin(client, msg, type, file),
-    reply: text => client.sendText(msg.from_user_id, text, msg.context_token)
+    reply: text => client.sendTextChunked
+      ? client.sendTextChunked(msg.from_user_id, text, msg.context_token)
+      : client.sendText(msg.from_user_id, text, msg.context_token)
   };
 }
 

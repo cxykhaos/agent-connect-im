@@ -95,12 +95,13 @@ async function main(args) {
     console.log('请私聊机器人发送配对码：', binding.code);
   }
   console.log(channels.get(channel), agent, '项目', project, '状态目录', state);
+  const workspace = { path: project };
   const createReceiver = media => handler({
-    agent, project, channel: channels.get(channel), binding, media,
+    agent, project: workspace, channel: channels.get(channel), binding, media,
     saveOwner: owner => save('binding.json', { owner }),
     allowFullAccess: (process.env.IM_ALLOW_FULL_ACCESS ?? '1') === '1', report: console.log
   });
-  await connect(channel, credentials, project, createReceiver, {
+  await connect(channel, credentials, workspace, createReceiver, {
     read: () => read('cursor.json', ''), save: value => save('cursor.json', value)
   });
 }

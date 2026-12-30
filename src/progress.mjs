@@ -282,7 +282,7 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
   async function sendResult(visible, attachments = 0) {
     const result = visible || label + ' 未返回文本。';
     await finish();
-    if (delivery && (proactive || source)) {
+    if (delivery) {
       return delivery.send(summary() + '\n' + result, reply, proactive, notices + streamCount + attachments);
     }
     const parts = Array.from(result);
