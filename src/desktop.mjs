@@ -5,7 +5,7 @@ import http2 from 'node:http2';
 import net from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { approvalNotice, describeExecApproval, otherInteractionNotice } from './desktop-approval.mjs';
+import { approvalNotice, describeExecApproval, interactionAnswer, pendingQuestion } from './desktop-approval.mjs';
 
 const service = '/agent.v1.AgentHostService/';
 let live;
@@ -344,25 +344,18 @@ async function answerInteractions(path, sessionId, fullAccess, permission, signa
   const watch = stream(path, 'WatchSessionInteractions', { sessionId }, event => {
     const items = event.snapshot?.interactions || event.state?.interactions || event.interactions || [];
     for (const item of items) {
-      const interactionId = item.interactionId;
-      if (!interactionId) continue;
-      if (item.execApproval) {
-        const approved = fullAccess || permission === '项目';
-        if (!announced.has(interactionId)) {
-          announced.add(interactionId);
-          const detail = describeExecApproval(item.execApproval);
-          Promise.resolve(notify?.(approvalNotice({ approved, fullAccess, permission, detail }))).catch(() => {});
-        }
-        unary(path, 'RespondToInteraction', {
-          sessionId, interactionId, execApproval: { approved, answeredByThePerson: false }
-        }).catch(() => {});
-        continue;
+      const interactionId = item.interactionId || item.interaction_id;
+      if (!interactionId || announced.has(interactionId)) continue;
+      const pending = pendingQuestion(item);
+      const answer = interactionAnswer(item, { fullAccess, permission });
+      if (!pending || !answer) continue;
+      announced.add(interactionId);
+      if (pending.kind === 'execApproval') {
+        const approved = Boolean(answer.execApproval?.approved);
+        const detail = describeExecApproval(pending.value);
+        Promise.resolve(notify?.(approvalNotice({ approved, fullAccess, permission, detail }))).catch(() => {});
       }
-      const kind = Object.keys(item).find(key => key !== 'interactionId' && item[key]);
-      if (kind && !announced.has(interactionId)) {
-        announced.add(interactionId);
-        Promise.resolve(notify?.(otherInteractionNotice(kind))).catch(() => {});
-      }
+      unary(path, 'RespondToInteraction', { sessionId, interactionId, ...answer }).catch(() => {});
     }
   }, signal);
   return watch;
