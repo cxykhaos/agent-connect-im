@@ -18,6 +18,49 @@ export function desktopStore() {
   return process.env.IM_DESKTOP_STORE || join(homedir(), '.grok', 'agent-host-daemon');
 }
 
+export const DELIVERY = { QUEUE: 1, NOW: 2, STEERED: 3, INTERRUPTED: 4 };
+
+export function normalizeDelivery(value) {
+  if (value === DELIVERY.QUEUE || value === 'QUEUE' || value === 'AGENT_HOST_SEND_DELIVERY_QUEUE') return DELIVERY.QUEUE;
+  if (value === DELIVERY.NOW || value === 'NOW' || value === 'AGENT_HOST_SEND_DELIVERY_NOW') return DELIVERY.NOW;
+  if (value === DELIVERY.STEERED || value === 'STEERED' || value === 'AGENT_HOST_SEND_DELIVERY_STEERED') return DELIVERY.STEERED;
+  if (value === DELIVERY.INTERRUPTED || value === 'INTERRUPTED' || value === 'AGENT_HOST_SEND_DELIVERY_INTERRUPTED') return DELIVERY.INTERRUPTED;
+  return 0;
+}
+
+export function resumeDelivery({ previous } = {}) {
+  return previous ? DELIVERY.STEERED : undefined;
+}
+
+export function sessionUpdatedAt(sessionId) {
+  if (!sessionId) return 0;
+  try {
+    const meta = JSON.parse(readFileSync(join(desktopStore(), 'sessions', sessionId, 'meta.json'), 'utf8'));
+    return Number(meta.updatedAtMs) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function activityHeartbeat(updatedAtMs) {
+  return {
+    method: 'item/completed',
+    item: {
+      id: 'desktop-activity-' + updatedAtMs,
+      type: 'agentMessage',
+      phase: 'commentary',
+      text: '桌面会话仍在执行'
+    }
+  };
+}
+
+export function historyReply(tree) {
+  const nodes = Array.isArray(tree?.nodes) ? tree.nodes : [];
+  const leafId = tree?.leafNodeId || tree?.leaf_node_id;
+  const leaf = nodes.find(node => (node.nodeId || node.node_id) === leafId) || nodes.at(-1);
+  return String(leaf?.replyPreview || leaf?.reply_preview || '').trim();
+}
+
 export function findDesktopPipe(names = readdirSync('\\\\.\\pipe\\')) {
   return names.find(name => /^grok-build-desktop-/i.test(name) && !/-grep$/i.test(name));
 }
@@ -397,7 +440,7 @@ async function waitForTurn({ path, clientInstanceId, sessionId, observe, signal,
   let lastActivity = Date.now();
   let lastRows = 0;
   const touch = () => { lastActivity = Date.now(); };
-  const ours = id => !expectedTurn || !id || id === expectedTurn;
+  const ours = id => !expectedTurn || id === expectedTurn;
   const takeSettled = value => {
     if (!value || !ours(value.turnId)) return;
     settled = value;
@@ -421,6 +464,7 @@ async function waitForTurn({ path, clientInstanceId, sessionId, observe, signal,
   }, signal);
   const interactions = await answerInteractions(path, sessionId, live?.fullAccess, live?.permission, signal, notify);
   const seen = new Set();
+  let lastSessionUpdate = sessionUpdatedAt(sessionId);
   const poll = setInterval(() => {
     const rows = readTranscript(project, sessionId);
     if (rows.length !== lastRows) {
@@ -428,6 +472,13 @@ async function waitForTurn({ path, clientInstanceId, sessionId, observe, signal,
       touch();
     }
     observeTranscript(rows, seen, observe);
+    const updatedAt = sessionUpdatedAt(sessionId);
+    if (updatedAt && updatedAt !== lastSessionUpdate) {
+      lastSessionUpdate = updatedAt;
+      touch();
+      const beat = activityHeartbeat(updatedAt);
+      observe?.(beat.method, beat.item);
+    }
   }, 1000);
   const interrupt = () => {
     if (turnId) unary(path, 'InterruptTurn', { sessionId, turnId, reason: 'im-interrupt' }).catch(() => {});
@@ -435,11 +486,20 @@ async function waitForTurn({ path, clientInstanceId, sessionId, observe, signal,
   signal?.addEventListener('abort', interrupt, { once: true });
   try {
     const sent = await send();
+    const deliveredAs = normalizeDelivery(sent.deliveredAs ?? sent.delivered_as);
     expectedTurn = sent.turnId;
     turnId = expectedTurn || turnId;
     if (live) live.turnId = turnId;
     settled = undefined;
     if (live) live.settled = undefined;
+    if (deliveredAs === DELIVERY.QUEUE) {
+      observe?.('item/completed', {
+        id: 'desktop-queued-' + (expectedTurn || Date.now()),
+        type: 'agentMessage',
+        phase: 'commentary',
+        text: '当前会话仍在执行，新消息已排队'
+      });
+    }
     for (const value of seenSettled) takeSettled(value);
     touch();
     while (!(settled || live?.settled)) {
@@ -475,7 +535,8 @@ export async function runDesktopTurn({ project, settings, previous, prompt, full
         clientInstanceId: prepared.clientInstanceId,
         text: prompt,
         mode: turnMode(fullAccess, settings.permission),
-        modelId
+        modelId,
+        delivery: resumeDelivery({ previous })
       }))
     });
     let rows = [];
@@ -485,7 +546,11 @@ export async function runDesktopTurn({ project, settings, previous, prompt, full
       await new Promise(resolve => setTimeout(resolve, 250));
     }
     observeTranscript(rows, seen, observe);
-    const text = assistantText(rows);
+    let text = assistantText(rows);
+    if (!text) {
+      const tree = await unary(prepared.path, 'GetHistoryTree', { sessionId: prepared.sessionId }).catch(() => ({}));
+      text = historyReply(tree);
+    }
     if (!text) throw Error('Cursor turn failed');
     return { threadId: prepared.sessionId, text };
   } finally {

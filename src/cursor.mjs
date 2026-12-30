@@ -132,7 +132,6 @@ async function execute(options, previous, text, restart, onInit) {
   const { project, settings, instructions, observe, fullAccess, signal: stop, channel, notify } = options;
   const signal = restart && stop ? AbortSignal.any([restart, stop]) : restart ?? stop;
   signal?.throwIfAborted();
-  const resumed = Boolean(previous);
   if (desktopEnabled()) {
     const onDesktop = previous && await hostHasSession(previous).catch(() => false) ? previous : undefined;
     if (!onDesktop) {
@@ -166,6 +165,7 @@ function cliPrompt(prompt, args) {
 async function executeCli({ project, settings, instructions, observe, fullAccess, signal: stop }, previous, text, restart, onInit) {
   const signal = restart && stop ? AbortSignal.any([restart, stop]) : restart ?? stop;
   signal?.throwIfAborted();
+  const resumed = Boolean(previous);
   if (!resumed) {
     writeFileSync(join(inboxDir(), 'im-collab-rules.txt'), instructions + '\n', { mode: 0o600 });
   }
