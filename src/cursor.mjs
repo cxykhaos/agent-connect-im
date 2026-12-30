@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { compactDesktopTurn, desktopEnabled, hostHasSession, runDesktopTurn, steerDesktopTurn } from './desktop.mjs';
 import { compactContext, conversation, selectConversation } from './session.mjs';
+import { imUserPrompt } from './im-instructions.mjs';
 import { spawnCli } from './spawn-cli.mjs';
 
 const efforts = { 低: 'low', 中: 'medium', 高: 'high', 极高: 'xhigh', Ultra: 'max' };
@@ -32,14 +33,25 @@ export function cursorModel(settings) {
   return params.length ? base + '[' + params.join(',') + ']' : base;
 }
 
+function dedupeAttachmentLines(text) {
+  const seen = new Set();
+  return text.split('\n').filter(line => {
+    if (!line.startsWith('附件本机路径：')) return true;
+    if (seen.has(line)) return false;
+    seen.add(line);
+    return true;
+  }).join('\n');
+}
+
 function asText(input) {
-  if (typeof input === 'string') return input;
+  if (typeof input === 'string') return dedupeAttachmentLines(input);
   const texts = input.filter(item => item.type === 'text').map(item => item.text);
   const images = input.filter(item => item.type === 'localImage' && item.path).map(item => item.path);
-  if (images.length && !texts.some(text => images.every(path => text.includes(path)))) {
-    texts.push('附件本机路径：' + JSON.stringify(images));
+  let joined = dedupeAttachmentLines(texts.join('\n'));
+  if (images.length && !images.every(path => joined.includes(path))) {
+    joined = [joined, '附件本机路径：' + JSON.stringify(images)].filter(Boolean).join('\n');
   }
-  return texts.join('\n');
+  return dedupeAttachmentLines(joined);
 }
 
 function inboxDir() {
@@ -49,7 +61,7 @@ function inboxDir() {
 }
 
 export async function runCursor(options) {
-  const { settings, input, owner, fullAccess, channel, onReady, signal } = options;
+  const { settings, input, owner, fullAccess, channel, onReady, signal, notify } = options;
   const state = conversation('cursor');
   const saved = cursorConversation(settings.permission, state);
   let previous = saved.owner === owner ? saved.threadId : undefined;
@@ -67,7 +79,7 @@ export async function runCursor(options) {
     if (desktop && desktopEnabled() && await hostHasSession(previous).catch(() => false)) {
       const compacted = await compactDesktopTurn({
         project: options.project, settings, previous, fullAccess, observe: options.observe, signal,
-        modelId: cursorModel(settings)
+        modelId: cursorModel(settings), notify: options.notify
       });
       return compacted.text;
     }
@@ -117,15 +129,19 @@ export async function runCursor(options) {
 }
 
 async function execute(options, previous, text, restart, onInit) {
-  const { project, settings, instructions, observe, fullAccess, signal: stop, channel } = options;
+  const { project, settings, instructions, observe, fullAccess, signal: stop, channel, notify } = options;
   const signal = restart && stop ? AbortSignal.any([restart, stop]) : restart ?? stop;
   signal?.throwIfAborted();
+  const resumed = Boolean(previous);
   if (desktopEnabled()) {
     const onDesktop = previous && await hostHasSession(previous).catch(() => false) ? previous : undefined;
+    if (!onDesktop) {
+      writeFileSync(join(inboxDir(), 'im-collab-rules.txt'), instructions + '\n', { mode: 0o600 });
+    }
     try {
       return await runDesktopTurn({
-        project, settings, previous: onDesktop, prompt: instructions + '\n\n' + text,
-        fullAccess, observe, signal, onInit: threadId => onInit?.(threadId, true),
+        project, settings, previous: onDesktop, prompt: imUserPrompt(instructions, text, Boolean(onDesktop)),
+        fullAccess, observe, signal, notify, onInit: threadId => onInit?.(threadId, true),
         title: channel + ' · Cursor · ' + new Date().toLocaleString('zh-CN'),
         modelId: cursorModel(settings)
       });
@@ -150,6 +166,9 @@ function cliPrompt(prompt, args) {
 async function executeCli({ project, settings, instructions, observe, fullAccess, signal: stop }, previous, text, restart, onInit) {
   const signal = restart && stop ? AbortSignal.any([restart, stop]) : restart ?? stop;
   signal?.throwIfAborted();
+  if (!resumed) {
+    writeFileSync(join(inboxDir(), 'im-collab-rules.txt'), instructions + '\n', { mode: 0o600 });
+  }
   const args = ['--print', '--output-format', 'stream-json', '--workspace', project, '--add-dir', inboxDir()];
   if (previous) args.push('--resume', previous);
   const model = cursorModel(settings);
@@ -160,7 +179,7 @@ async function executeCli({ project, settings, instructions, observe, fullAccess
     args.push('--sandbox', 'enabled');
     if (settings.permission !== '项目') args.push('--mode', 'ask');
   }
-  const prompt = instructions + '\n\n' + text;
+  const prompt = imUserPrompt(instructions, text, resumed);
   // Windows batch shims can drop stdin, so print mode also receives the prompt as an argument.
   cliPrompt(prompt, args);
   const child = spawnCli(process.env.CURSOR_BIN || 'cursor-agent', args, {
@@ -183,10 +202,12 @@ async function executeCli({ project, settings, instructions, observe, fullAccess
     forceKill ??= setTimeout(() => child.kill('SIGKILL'), 3000);
   }
   signal?.addEventListener('abort', interrupt, { once: true });
+  const configured = Number(process.env.IM_AGENT_IDLE_MS);
+  const idleMs = Number.isFinite(configured) && configured > 0 ? configured : 12 * 60 * 1000;
   const idle = setTimeout(() => {
     timedOut = true;
     interrupt();
-  }, 15 * 60 * 1000);
+  }, idleMs);
   const lines = createInterface({ input: child.stdout });
   child.stdin.on('error', () => child.kill());
   child.stdin.end(prompt + '\n');

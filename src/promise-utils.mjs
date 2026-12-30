@@ -1,0 +1,10 @@
+export function promiseWithResolvers() {
+  if (typeof Promise.withResolvers === 'function') return Promise.withResolvers();
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}

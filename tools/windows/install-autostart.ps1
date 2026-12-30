@@ -1,7 +1,7 @@
 ﻿param(
   [Parameter(Mandatory = $true)][ValidateSet('qq', 'weixin', 'feishu', 'wecom')][string]$Channel,
   [Parameter(Mandatory = $true)][string]$Project,
-  [ValidateSet('codex', 'cursor')][string]$Agent = 'codex',
+  [ValidateSet('codex', 'cursor')][string]$Agent = 'cursor',
   [string]$Node = '',
   [string]$Repo = '',
   [string]$CliBin = ''
@@ -15,25 +15,38 @@ if (-not $Node) {
   $Node = $found.Source
 }
 $projectPath = (Resolve-Path $Project).Path
-$cli = Join-Path $Repo 'src\cli.mjs'
-if (-not (Test-Path $cli)) { throw "找不到 $cli" }
+$runner = Join-Path $PSScriptRoot 'run-hidden.ps1'
+if (-not (Test-Path $runner)) { throw "找不到 $runner" }
+
+if (-not $CliBin -and $Agent -eq 'cursor') {
+  $agentDir = Join-Path $env:LOCALAPPDATA 'cursor-agent'
+  foreach ($name in @('cursor-agent.cmd', 'cursor-agent.exe', 'cursor-agent.ps1')) {
+    $candidate = Join-Path $agentDir $name
+    if (Test-Path $candidate) { $CliBin = $candidate; break }
+  }
+}
 
 $task = "agent-connect-im-$Channel"
-$argument = "`"$cli`" $Channel `"$projectPath`" --agent $Agent"
-$action = New-ScheduledTaskAction -Execute $Node -Argument $argument -WorkingDirectory $Repo
+$argument = @(
+  '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+  '-File', $runner,
+  '-Channel', $Channel,
+  '-Project', $projectPath,
+  '-Agent', $Agent,
+  '-Node', $Node,
+  '-Repo', $Repo
+)
+if ($CliBin) { $argument += @('-CliBin', $CliBin) }
+
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ($argument | ForEach-Object {
+  if ($_ -match '\s') { '"' + ($_ -replace '"', '""') + '"' } else { $_ }
+}) -WorkingDirectory $Repo
 $trigger = New-ScheduledTaskTrigger -AtLogOn
 $settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
 
-$envVars = @{
-  IM_AGENT = $Agent
-}
-if ($CliBin) {
-  if ($Agent -eq 'cursor') { $envVars.CURSOR_BIN = $CliBin } else { $envVars.CODEX_BIN = $CliBin }
-}
-
 Register-ScheduledTask -TaskName $task -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
 Start-ScheduledTask -TaskName $task
-Write-Host "已注册并启动计划任务 $task"
+Write-Host "已注册并启动计划任务 $task（经 run-hidden 守护，自动解析 CURSOR_BIN）"
 Write-Host "工作目录 $Repo"
-Write-Host "命令 $Node $argument"
+Write-Host "命令 powershell.exe $($argument -join ' ')"

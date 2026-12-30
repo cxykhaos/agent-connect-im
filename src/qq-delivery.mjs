@@ -48,8 +48,9 @@ export function textDelivery(report, { segmentSize = defaultSegment, limit = rep
     const version = generation;
     const current = () => version === generation;
     for (let i = 0; i < parts.length; i++) {
-      const passive = used + i < limit || !proactive ? reply : undefined;
-      if (await sendPart(parts[i], passive, proactive, current)) continue;
+      const preferReply = used + i < limit || !proactive || parts[i].includes('【结果】');
+      if (await sendPart(parts[i], preferReply ? reply : undefined, proactive, current)) continue;
+      if (reply && proactive && !preferReply && await sendPart(parts[i], reply, undefined, current)) continue;
       if (!current()) return;
       pending.unshift(parts.slice(i));
       try { report?.(label + '中断，待续发 ' + (parts.length - i) + ' 段'); } catch {}

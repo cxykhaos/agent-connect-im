@@ -5,6 +5,7 @@ import http2 from 'node:http2';
 import net from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { approvalNotice, describeExecApproval, otherInteractionNotice } from './desktop-approval.mjs';
 
 const service = '/agent.v1.AgentHostService/';
 let live;
@@ -338,7 +339,8 @@ export async function steerDesktopTurn(text) {
   return true;
 }
 
-async function answerInteractions(path, sessionId, fullAccess, permission, signal) {
+async function answerInteractions(path, sessionId, fullAccess, permission, signal, notify) {
+  const announced = new Set();
   const watch = stream(path, 'WatchSessionInteractions', { sessionId }, event => {
     const items = event.snapshot?.interactions || event.state?.interactions || event.interactions || [];
     for (const item of items) {
@@ -346,9 +348,20 @@ async function answerInteractions(path, sessionId, fullAccess, permission, signa
       if (!interactionId) continue;
       if (item.execApproval) {
         const approved = fullAccess || permission === '项目';
+        if (!announced.has(interactionId)) {
+          announced.add(interactionId);
+          const detail = describeExecApproval(item.execApproval);
+          Promise.resolve(notify?.(approvalNotice({ approved, fullAccess, permission, detail }))).catch(() => {});
+        }
         unary(path, 'RespondToInteraction', {
           sessionId, interactionId, execApproval: { approved, answeredByThePerson: false }
         }).catch(() => {});
+        continue;
+      }
+      const kind = Object.keys(item).find(key => key !== 'interactionId' && item[key]);
+      if (kind && !announced.has(interactionId)) {
+        announced.add(interactionId);
+        Promise.resolve(notify?.(otherInteractionNotice(kind))).catch(() => {});
       }
     }
   }, signal);
@@ -383,12 +396,24 @@ async function prepareDesktop({ project, settings, previous, fullAccess, title }
   return { path: endpoint.path, clientInstanceId, sessionId };
 }
 
-async function waitForTurn({ path, clientInstanceId, sessionId, observe, signal, project, send }) {
+async function waitForTurn({ path, clientInstanceId, sessionId, observe, signal, project, send, notify }) {
   let turnId;
   let settled;
+  let expectedTurn;
+  const seenSettled = [];
+  let lastActivity = Date.now();
+  let lastRows = 0;
+  const touch = () => { lastActivity = Date.now(); };
+  const ours = id => !expectedTurn || !id || id === expectedTurn;
+  const takeSettled = value => {
+    if (!value || !ours(value.turnId)) return;
+    settled = value;
+    if (live) live.settled = value;
+  };
   const turns = stream(path, 'WatchTurns', { clientInstanceId }, event => {
     if (event.turn?.sessionId !== sessionId) return;
-    if (event.turn.started?.turnId) {
+    touch();
+    if (event.turn.started?.turnId && ours(event.turn.started.turnId)) {
       turnId = event.turn.started.turnId;
       settled = undefined;
       if (live) {
@@ -397,25 +422,36 @@ async function waitForTurn({ path, clientInstanceId, sessionId, observe, signal,
       }
     }
     if (event.turn.settled) {
-      settled = event.turn.settled;
-      if (live) live.settled = settled;
+      seenSettled.push(event.turn.settled);
+      takeSettled(event.turn.settled);
     }
   }, signal);
-  const interactions = await answerInteractions(path, sessionId, live?.fullAccess, live?.permission, signal);
+  const interactions = await answerInteractions(path, sessionId, live?.fullAccess, live?.permission, signal, notify);
   const seen = new Set();
-  const poll = setInterval(() => observeTranscript(readTranscript(project, sessionId), seen, observe), 1000);
+  const poll = setInterval(() => {
+    const rows = readTranscript(project, sessionId);
+    if (rows.length !== lastRows) {
+      lastRows = rows.length;
+      touch();
+    }
+    observeTranscript(rows, seen, observe);
+  }, 1000);
   const interrupt = () => {
     if (turnId) unary(path, 'InterruptTurn', { sessionId, turnId, reason: 'im-interrupt' }).catch(() => {});
   };
   signal?.addEventListener('abort', interrupt, { once: true });
   try {
     const sent = await send();
-    turnId ||= sent.turnId;
+    expectedTurn = sent.turnId;
+    turnId = expectedTurn || turnId;
     if (live) live.turnId = turnId;
-    const deadline = Date.now() + 15 * 60 * 1000;
+    settled = undefined;
+    if (live) live.settled = undefined;
+    for (const value of seenSettled) takeSettled(value);
+    touch();
     while (!(settled || live?.settled)) {
       signal?.throwIfAborted();
-      if (Date.now() > deadline) throw Error('IDLE_TIMEOUT');
+      if (Date.now() - lastActivity > 15 * 60 * 1000) throw Error('IDLE_TIMEOUT');
       await new Promise(resolve => setTimeout(resolve, 300));
     }
     settled ||= live?.settled;
@@ -431,7 +467,7 @@ async function waitForTurn({ path, clientInstanceId, sessionId, observe, signal,
   }
 }
 
-export async function runDesktopTurn({ project, settings, previous, prompt, fullAccess, observe, signal, onInit, title, modelId }) {
+export async function runDesktopTurn({ project, settings, previous, prompt, fullAccess, observe, signal, onInit, title, modelId, notify }) {
   const prepared = await prepareDesktop({ project, settings, previous, fullAccess, title });
   onInit?.(prepared.sessionId);
   live = {
@@ -440,7 +476,7 @@ export async function runDesktopTurn({ project, settings, previous, prompt, full
   };
   try {
     const { seen } = await waitForTurn({
-      ...prepared, observe, signal, project,
+      ...prepared, observe, signal, project, notify,
       send: () => unary(prepared.path, 'SendAction', desktopUserMessage({
         sessionId: prepared.sessionId,
         clientInstanceId: prepared.clientInstanceId,
@@ -464,7 +500,7 @@ export async function runDesktopTurn({ project, settings, previous, prompt, full
   }
 }
 
-export async function compactDesktopTurn({ project, settings, previous, fullAccess, observe, signal, modelId }) {
+export async function compactDesktopTurn({ project, settings, previous, fullAccess, observe, signal, modelId, notify }) {
   if (!previous || !(await hostHasSession(previous))) throw Error('当前桌面会话不可用。');
   const prepared = await prepareDesktop({ project, settings, previous, fullAccess });
   live = {
@@ -473,7 +509,7 @@ export async function compactDesktopTurn({ project, settings, previous, fullAcce
   };
   try {
     await waitForTurn({
-      ...prepared, observe, signal, project,
+      ...prepared, observe, signal, project, notify,
       send: () => unary(prepared.path, 'SendAction', desktopSummarizeRequest({
         sessionId: prepared.sessionId,
         clientInstanceId: prepared.clientInstanceId,

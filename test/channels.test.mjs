@@ -18,6 +18,41 @@ test('QQ dispatch ignores group messages, bots and duplicate events', async () =
   assert.deepEqual(calls, [[replyTarget, 'hello']]);
 });
 
+test('QQ dispatch ignores the same slash command while the first reply is still sending', async () => {
+  const calls = [];
+  const bot = { sendText: async (...args) => calls.push(args), openStream: () => undefined };
+  const replyTarget = { scope: 'c2c', targetId: 'u1' };
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const dispatch = dispatchTo(async message => {
+    calls.push('handle');
+    await message.reply('ok');
+    await gate;
+  });
+  const base = { kind: 'c2c', author: { id: 'a' }, replyTarget, content: '/new' };
+  const mapped1 = qqMessage(bot, { ...base, messageId: 'm1' });
+  const mapped2 = qqMessage(bot, { ...base, messageId: 'm2' });
+  mapped1.reply = async text => { calls.push('reply'); return text; };
+  mapped2.reply = async text => { calls.push('reply'); return text; };
+  dispatch(mapped1);
+  dispatch(mapped2);
+  await Promise.resolve();
+  assert.equal(calls.filter(x => x === 'handle').length, 1);
+  release();
+  await Promise.resolve();
+});
+
+test('QQ dispatch drops rapid replays with a new message id but same text', async () => {
+  const calls = [];
+  const bot = { sendText: async (...args) => calls.push(args), openStream: () => undefined };
+  const replyTarget = { scope: 'c2c', targetId: 'u1' };
+  const dispatch = dispatchTo(async message => message.reply('ok'));
+  const base = { kind: 'c2c', author: { id: 'a' }, replyTarget, content: '/状态' };
+  dispatch(qqMessage(bot, { ...base, messageId: 'm1' }));
+  dispatch(qqMessage(bot, { ...base, messageId: 'm2' }));
+  assert.equal(calls.length, 1);
+});
+
 test('Feishu parses private user messages and replies to the originating chat', async () => {
   const calls = [];
   const client = { im: { message: { create: async params => { calls.push(params); return { code: 0 }; } } } };

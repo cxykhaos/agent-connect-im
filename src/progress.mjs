@@ -1,4 +1,5 @@
 import { replyLimit, withDeadline } from './qq-delivery.mjs';
+import { qqLabel, qqTags } from './qq-text.mjs';
 
 const actions = new Map([
   ['fileRead', '查看项目文件'], ['fileChange', '修改文件'], ['webSearch', '搜索资料'], ['imageView', '查看图片'],
@@ -30,7 +31,7 @@ function errorCode(error) {
   return http ? 'HTTP ' + http : '网络或连接异常';
 }
 
-export function progress(source, reply, report = () => {}, label = 'Codex', proactive, delivery) {
+export function progress(source, reply, report = () => {}, label = 'Codex', proactive, delivery, { tags = false } = {}) {
   const start = performance.now();
   const running = new Map();
   const completed = new Set();
@@ -51,16 +52,19 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
   let serial = 0;
   let streamVersion = 0;
   let noticeAt = start + firstNoticeMs;
+  let lastActivityAt = start;
 
   function observe(method, item) {
     if (stoppedAt !== undefined || !item?.id || completed.has(item.id)) return;
     if (item.type === 'agentMessage') {
       if (method === 'item/completed' && item.phase === 'commentary' && item.text?.trim()) {
+        lastActivityAt = performance.now();
         const chars = Array.from(item.text.trim());
         latest = chars.length > 420 ? chars.slice(0, 419).join('') + '…' : chars.join('');
       }
       return;
     }
+    lastActivityAt = performance.now();
     const label = running.get(item.id) || action(item);
     if (!label) return;
     if (method === 'item/started') running.set(item.id, label);
@@ -82,7 +86,10 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
     if (running.size) current = '正在' + [...running.values()].at(-1);
     if (running.size > 1) current += ' · ' + running.size + ' 项进行中';
     if (stoppedAt !== undefined) current = '正在发送结果';
-    return label + ' · ' + summary() + '\n' + (note ? note + '\n' : '') + current;
+    let body = label + ' · ' + summary() + '\n';
+    if (note?.trim()) body += qqTags.thinking + '\n' + note.trim() + '\n';
+    body += current;
+    return tags ? qqLabel(qqTags.progress, body) : body;
   }
 
   function log(message) {
@@ -167,6 +174,7 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
   }
 
   async function update(version) {
+    if (stoppedAt !== undefined) return;
     const now = performance.now();
     if (ordinary && following && open && version !== streamVersion) {
       stream = undefined;
@@ -191,7 +199,10 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
         stream = open();
       }
       // QQ only renders updates which extend the previously accepted text.
-      const activity = running.size ? '正在' + [...running.values()].at(-1) : '分析中';
+      const quietMs = performance.now() - lastActivityAt;
+      const activity = running.size ? '正在' + [...running.values()].at(-1)
+        : quietMs >= 90_000 ? '等待模型响应（' + Math.floor(quietMs / 1000) + ' 秒无新步骤，可发 /中断）'
+          : '分析中';
       const line = summary() + ' · ' + activity;
       const next = accepted ? accepted + '\n' + line : status();
       await withDeadline(stream.update(next));
@@ -244,7 +255,8 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
   }
 
   function refresh() {
-    if (pending || stoppedAt !== undefined) return pending;
+    if (stoppedAt !== undefined) return pending;
+    if (pending) return pending;
     const version = serial;
     const job = update(version).finally(() => {
       if (pending !== job) return;
@@ -261,6 +273,7 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
   function stop() {
     stoppedAt ??= performance.now();
     clearInterval(timer);
+    stream?.cancel?.();
   }
 
   async function finish() {
@@ -282,14 +295,17 @@ export function progress(source, reply, report = () => {}, label = 'Codex', proa
   async function sendResult(visible, attachments = 0) {
     const result = visible || label + ' 未返回文本。';
     await finish();
+    const payload = tags ? qqLabel(qqTags.result, summary() + '\n' + result) : summary() + '\n' + result;
     if (delivery) {
-      return delivery.send(summary() + '\n' + result, reply, proactive, notices + streamCount + attachments);
+      const spent = notices + streamCount + attachments;
+      const used = Math.min(spent, Math.max(0, replyLimit - 1));
+      return delivery.send(payload, reply, proactive, used);
     }
-    const parts = Array.from(result);
+    const parts = Array.from(payload);
     const available = Math.max(1, replyLimit - notices - streamCount - attachments);
     const size = source ? Math.max(920, Math.ceil(parts.length / available)) : 920;
     for (let i = 0; i < parts.length; i += size) {
-      const prefix = i === 0 ? summary() + '\n' : '';
+      const prefix = i === 0 ? '' : '';
       const text = prefix + parts.slice(i, i + size).join('');
       try {
         await reply(text);

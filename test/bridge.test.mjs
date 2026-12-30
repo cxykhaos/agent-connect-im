@@ -29,6 +29,26 @@ function chat(t, options) {
   return { send, replies };
 }
 
+test('result delivery success does not send a separate handler failure after media errors', async t => {
+  const { send, replies } = chat(t, {
+    answer: async () => 'done',
+    media: async () => { throw Error('tts down'); }
+  });
+  await send('/语音回复 ok');
+  const text = replies.join('\n');
+  assert.match(text, /done/);
+  assert.doesNotMatch(text, /消息处理或回复失败/);
+  assert.match(text, /语音未发送/);
+});
+
+test('undefined agent output still finishes without outer reply failure', async t => {
+  const { send, replies } = chat(t, { agent: 'cursor', answer: async () => undefined });
+  await send('好吧');
+  const text = replies.join('\n');
+  assert.doesNotMatch(text, /消息处理或回复失败/);
+  assert.match(text, /未返回文本/);
+});
+
 test('pairing requires a private code, persists once and ignores other accounts', async t => {
   const owners = [];
   const { send, replies } = chat(t, { binding: { code: 'pair' }, saveOwner: sender => owners.push(sender) });
@@ -39,6 +59,26 @@ test('pairing requires a private code, persists once and ignores other accounts'
   assert.deepEqual(owners, ['a']);
   assert.equal(replies.length, 1);
   assert.match(replies[0], /配对成功/);
+});
+
+test('inbound messages are serialized while a reply is still sending', async t => {
+  const order = [];
+  const gate = Promise.withResolvers();
+  const { send } = chat(t, { agent: 'cursor' });
+  const first = send('/状态', {
+    reply: async text => {
+      order.push('first-start');
+      await gate.promise;
+      order.push('first-end');
+      return text;
+    }
+  });
+  const second = send('/状态', { reply: async () => order.push('second') });
+  await Promise.resolve();
+  assert.deepEqual(order, ['first-start']);
+  gate.resolve();
+  await Promise.all([first, second]);
+  assert.deepEqual(order, ['first-start', 'first-end', 'second']);
 });
 
 test('explicit full access opt-out, sandbox settings and Ultra', async t => {

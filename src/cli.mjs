@@ -1,11 +1,11 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { handler } from './bridge.mjs';
 import { connect, login } from './channels.mjs';
-import { cliVersion } from './spawn-cli.mjs';
+import { cliVersion, resolveCliBin } from './spawn-cli.mjs';
 
 const usage = '用法：npm start -- <qq|weixin|feishu|wecom> <项目目录> [--agent codex|cursor] [--login]\n' +
   'QQ 和微信支持扫码，--login 可重新扫码。飞书和企业微信的环境变量见 README。';
@@ -24,6 +24,42 @@ function read(path, fallback) {
     if (error.code !== 'ENOENT') throw error;
     return fallback;
   }
+}
+
+function processAlive(pid) {
+  if (!pid || !Number.isInteger(pid)) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function acquireBridgeLock(stateDir) {
+  const lockPath = join(stateDir, 'bridge.lock');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = openSync(lockPath, 'wx');
+      writeSync(fd, String(process.pid));
+      const release = () => {
+        try { closeSync(fd); } catch {}
+        try { unlinkSync(lockPath); } catch {}
+      };
+      process.on('exit', release);
+      process.on('SIGINT', () => process.exit(0));
+      process.on('SIGTERM', () => process.exit(0));
+      return;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      try {
+        const pid = Number(readFileSync(lockPath, 'utf8'));
+        if (processAlive(pid)) return fail('已有桥接在运行（PID ' + pid + '）。请只保留一个接收进程。');
+      } catch {}
+      try { unlinkSync(lockPath); } catch { return fail('无法获取桥接锁，请结束多余的 cli.mjs 后重试。'); }
+    }
+  }
+  return fail('无法获取桥接锁。');
 }
 
 function save(path, value) {
@@ -65,8 +101,8 @@ async function main(args) {
   const project = realpathSync(path);
   if (!statSync(project).isDirectory()) return fail('请指定项目目录。');
   const env = fromEnvironment(channel);
-  const variable = agent === 'cursor' ? 'CURSOR_BIN' : 'CODEX_BIN';
-  const bin = process.env[variable] || (agent === 'cursor' ? 'cursor-agent' : 'codex');
+  const { variable, bin } = resolveCliBin(agent);
+  process.env[variable] = bin;
   if (cliVersion(bin).status !== 0) {
     return fail('无法启动 ' + agent + '。请检查 PATH 或设置 ' + variable + ' 为可执行文件的绝对路径。');
   }
@@ -88,6 +124,7 @@ async function main(args) {
   const key = createHash('sha256').update(JSON.stringify([account, project])).digest('hex').slice(0, 24);
   const state = join(dir, key);
   mkdirSync(state, { recursive: true, mode: 0o700 });
+  acquireBridgeLock(state);
   process.chdir(state);
   const binding = read('binding.json', {});
   if (!binding.owner) {
