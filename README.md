@@ -152,6 +152,8 @@ Codex 或 Cursor 请求最终失败时，机器人在原私聊中发送原因和
 
 Windows 推荐经 `tools/windows/run-hidden.ps1` 守护桥接进程（崩溃后自动拉起，并设置 `CURSOR_BIN`）。`cli.mjs` 在计划任务等缺少用户 PATH 的环境也会自动解析 `%LOCALAPPDATA%\cursor-agent\cursor-agent.cmd`。登录自启请用下方安装脚本注册计划任务。先停止前台守护进程，进入本仓库根目录，替换项目路径后运行。需确保登录会话能访问所选 CLI 的配置和环境变量。
 
+Windows 上如果没有设置 `HTTP_PROXY`、`HTTPS_PROXY` 或 `ALL_PROXY`，桥接会沿用当前用户的系统代理，并让 `127.0.0.1` 和 `localhost` 直连。Codex CLI 不会自己读取系统代理，缺少这一步时任务可能一直停在 0 步。
+
 ~~~powershell
 powershell -File tools/windows/install-autostart.ps1 -Channel qq -Project C:\path\to\project -Agent cursor -Node "C:\code\core\node22\node.exe"
 ~~~

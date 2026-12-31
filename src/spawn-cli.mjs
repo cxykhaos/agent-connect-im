@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -21,6 +22,50 @@ function preferCursorCmd(bin) {
   if (process.platform !== 'win32' || !/\.ps1$/i.test(bin)) return bin;
   const cmd = bin.replace(/\.ps1$/i, '.cmd');
   return existsSync(cmd) ? cmd : bin;
+}
+
+export function proxyFromServer(server) {
+  const text = String(server || '').trim();
+  if (!text) return '';
+  if (!text.includes('=')) return text.includes('://') ? text : 'http://' + text;
+  const parts = {};
+  for (const item of text.split(';')) {
+    const index = item.indexOf('=');
+    if (index < 0) continue;
+    parts[item.slice(0, index).trim().toLowerCase()] = item.slice(index + 1).trim();
+  }
+  const chosen = parts.https || parts.http || '';
+  if (!chosen) return '';
+  return chosen.includes('://') ? chosen : 'http://' + chosen;
+}
+
+function readWindowsProxy() {
+  try {
+    const enabled = execFileSync('reg', [
+      'query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings', '/v', 'ProxyEnable'
+    ], { encoding: 'utf8', windowsHide: true });
+    if (!/ProxyEnable\s+REG_DWORD\s+0x1\b/i.test(enabled)) return '';
+    const server = execFileSync('reg', [
+      'query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings', '/v', 'ProxyServer'
+    ], { encoding: 'utf8', windowsHide: true });
+    const match = server.match(/ProxyServer\s+REG_SZ\s+(.+)\s*$/im);
+    return match ? match[1].trim() : '';
+  } catch {
+    return '';
+  }
+}
+
+/** Codex CLI does not read the Windows system proxy. Hidden IM launches often have no proxy env. */
+export function applySystemProxy(env = process.env, platform = process.platform, read = readWindowsProxy) {
+  if (env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || env.ALL_PROXY || env.all_proxy) return env;
+  if (platform !== 'win32') return env;
+  const proxy = proxyFromServer(read());
+  if (!proxy) return env;
+  env.HTTP_PROXY = proxy;
+  env.HTTPS_PROXY = proxy;
+  env.ALL_PROXY = proxy;
+  if (!env.NO_PROXY && !env.no_proxy) env.NO_PROXY = '127.0.0.1,localhost';
+  return env;
 }
 
 /** Resolve Codex/Cursor CLI path; plan-task and watchdog launches often lack user PATH. */

@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { handler } from './bridge.mjs';
 import { connect, login } from './channels.mjs';
-import { cliVersion, resolveCliBin } from './spawn-cli.mjs';
+import { applySystemProxy, cliVersion, resolveCliBin } from './spawn-cli.mjs';
 
 const usage = '用法：npm start -- <qq|weixin|feishu|wecom> <项目目录> [--agent codex|cursor] [--login]\n' +
   'QQ 和微信支持扫码，--login 可重新扫码。飞书和企业微信的环境变量见 README。';
@@ -100,6 +100,7 @@ async function main(args) {
   }
   const project = realpathSync(path);
   if (!statSync(project).isDirectory()) return fail('请指定项目目录。');
+  applySystemProxy();
   const env = fromEnvironment(channel);
   const { variable, bin } = resolveCliBin(agent);
   process.env[variable] = bin;
